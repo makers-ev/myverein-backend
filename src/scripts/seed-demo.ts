@@ -164,7 +164,7 @@ export async function loginRows(opts: DemoOptions, clubId: string): Promise<Arra
           .where(eq(clubRoles.memberId, m.id))
       : [];
     const names = [...(m && m.role !== "guest" ? ["mitglied"] : []), ...roles.map((r) => (r.department ? `${r.roleType} (${r.department})` : r.roleType))];
-    rows.push({ email, name: a.name, account: m ? m.role : u?.role === "admin" ? "Plattform-Admin" : "kein Mitglied", roles: names.join(", ") || "-", purpose: a.purpose });
+    rows.push({ email, name: a.name, account: m ? m.role : "kein Mitglied", roles: names.join(", ") || "-", purpose: a.purpose });
   }
   return rows;
 }

@@ -179,7 +179,7 @@ describe("seed:demo", () => {
     expect(by.vorsitz!.roles).toContain("vorsitz");
     expect(by.kassenwart!.roles).toContain("kassenwart");
     expect(by["erziehungsberechtigt"]!.account).toBe("guest");
-    expect(by.admin!.account).toBe("Plattform-Admin");
+    expect(by.admin).toBeUndefined();
     expect(rows.length).toBeGreaterThanOrEqual(14);
     const { auth } = await import("../auth/auth.js");
     const signIn = await auth.api.signInEmail({ body: { email: `vorsitz@${opts.emailDomain}`, password: opts.password } });
