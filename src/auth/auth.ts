@@ -93,6 +93,8 @@ export const auth = betterAuth({
   },
   emailAndPassword: {
     enabled: true,
+    // No public self-registration: accounts are created server-side (admin.createUser / seed scripts) only.
+    disableSignUp: true,
     requireEmailVerification: true,
     // Security notice after a completed reset (G8). The reset mail itself stays a Better Auth mail on purpose: it must work
     // before the account has a verified address, so it cannot depend on the dispatcher's mandatory-class contact rules.

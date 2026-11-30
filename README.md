@@ -1,6 +1,6 @@
 # MyVerein Backend
 
-A Hono API for MyVerein, a club-management product for German-style Vereine (Mitgliederverwaltung, Kalender/Treffen, Lager/Material, Standort-Infocenter — see the [MyVerein Concept](../../lpj-its-vault/20_Products/MyVerein/01_Concept%20&%20Planning/Concept%20-%20MyVerein.md) in the company vault). Forked from the Better Auth Template Suite's `_template_better-auth-backend`; Better Auth still owns identity end to end (sign-up, sign-in, sessions, two-factor, organizations, admin roles) — nothing here re-implements auth.
+A Hono API for MyVerein, a club-management product for German-style Vereine (Mitgliederverwaltung, Kalender/Treffen, Lager/Material, Standort-Infocenter — see the [MyVerein Concept](../../lpj-its-vault/20_Products/MyVerein/01_Concept%20&%20Planning/Concept%20-%20MyVerein.md) in the company vault). Forked from the Better Auth Template Suite's `_template_better-auth-backend`; Better Auth still owns identity end to end (sign-in, sessions, two-factor, organizations, admin roles; public e-mail sign-up is disabled via `emailAndPassword.disableSignUp`, accounts are created server-side) — nothing here re-implements auth.
 
 A club is a Better Auth `organization`; a person's club identity is an app-owned `club_members` row (Wave 7, [ADR-003](../lpj-its-vault/20_Products/MyVerein/Architecture%20%26%20ADRs/ADR-003%20-%20Mitglied%20ohne%20Konto%20als%20eigene%20Entitaet.md): master data, status, category, member number, optionally linked to Better Auth's `member` account row — members without an account, e.g. children, exist too), plus a `club_roles` table for fine-grained board/department roles (Vorsitz, Kassenwart, Trainer, ...) layered on top of Better Auth's own coarse `member.role`. See [Data model](#data-model) for the full shape and [Key decisions](#key-decisions) for why the role model is split this way.
 
@@ -89,11 +89,10 @@ npm run seed:demo -- --force       # allow NODE_ENV=production (never use on a r
 - *No production:* `NODE_ENV=production` is refused unless `--force`.
 - *No mail goes out:* invitations, announcements and absence notices go through the real notification pipeline (so delivery proof exists), but the demo addresses (`*.local`) are undeliverable by design; at the end of the run the queued e-mail/push deliveries of the demo club are closed as sent and their jobs removed, so a running worker never tries to mail anybody. Two jobs stay on purpose: the "voting has started" notice of the open circular resolution and the scheduled announcement (both create in-app entries when the worker runs).
 
-**Logins.** All demo accounts have verified e-mail and the same password (`DEMO_PASSWORD`, default `Demo-Verein-2026!`, printed at the end of every run together with a table of roles). E-mails are `<name>@demo.myverein.local`.
+**Logins.** All demo accounts have verified e-mail and the same password (`DEMO_PASSWORD`, default `Demo-Verein-2026!`, printed at the end of every run together with a table of roles). The seed creates **no platform admin** — create one separately with `npm run seed:admin` if needed (the open registration of `gruender@` then waits for that review). E-mails are `<name>@demo.myverein.local`.
 
 | Login | Account | Club role(s) | What it demonstrates |
 |---|---|---|---|
-| `admin@` | platform `admin` | - | Platform admin views: open club registration (`gruender@`), jobs, mail log, DPA draft |
 | `vorsitz@` | owner | `vorsitz` | Everything the board may do; chairs the assemblies; time report with amounts, rate cards, confirms time entries |
 | `stellv.vorsitz@` | admin | `stellv_vorsitz` | Same rights as the chair |
 | `kassenwart@` | member | `kassenwart` | Sensitive member data and KPIs only; **term ends in 21 days**; time report with amounts (`time:read_rates`), cannot confirm |
@@ -2092,7 +2091,7 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 
 | Route | Method | Auth | Notes |
 |---|---|---|---|
-| `/api/auth/*` | GET, POST | varies | Better Auth's own routes: sign-up, sign-in, session, 2FA, organization, admin. See `/api/auth/reference` for the generated OpenAPI docs. |
+| `/api/auth/*` | GET, POST | varies | Better Auth's own routes: sign-in (`POST /sign-up/email` is disabled and answers an error), session, 2FA, organization, admin. See `/api/auth/reference` for the generated OpenAPI docs. |
 | `/health` | GET | none | Liveness — never touches the database, can't flap on a Postgres blip |
 | `/ready` | GET | none | Readiness — pings Postgres, returns 503 if unreachable; includes `worker` heartbeat when the process runs the job worker |
 | `/my-clubs` | GET | session | Clubs the caller already belongs to (`clubId`/`clubName`/`memberId`/`orgRole`/`suspended`/`suspension` per row; `suspended` = locked by the platform, Wave 15 B7; `suspension: { since, note } \| null` carries only the note meant for members, never the internal reason) — how a client picks a `clubId` for every other club-scoped route below. **Clubs the person has left are not listed** (effective status `ausgetreten`/`ausgeschlossen`/`verstorben`, see [Exit workflow](#exit-workflow)). No "browse public clubs" directory in Wave 1 |
