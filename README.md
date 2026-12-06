@@ -1367,6 +1367,7 @@ Committed in `src/db/migrations/`, applied in order by `npm run db:migrate:runti
 | `0057_document-legal-hold-reason` | Wave 13 review, additive: `documents.legal_hold_reason` (board note, max 200 characters) |
 | `0058_acknowledgement-status-check` | Wave 13 review, additive: CHECK on `document_acknowledgements.status` (`offen`, `bestaetigt`, `abgelehnt`; `abgelaufen` is derived and never stored) |
 | `0065_time-clock-recovery` | Wave 16, additive: `time_entries.corrected`, `auto_closed`, `closed_by_other` (boolean, default false), `closed_by` (FK `user`, set null), `long_run_reminder_at`, partial index `time_entries_running_idx` (running entries by start, for the sweep). Existing rows keep `false`/`NULL`; stuck entries already in the data are ended by the `time_entry_sweep` job (flagged `autoClosed`, the person is notified), never silently |
+| `0066_club-setup-progress` | Wave 17, additive: `club_settings.setup_dismissed_at` (timestamptz, NULL = checklist shown), `setup_acknowledged` (jsonb array of step keys, default `[]`), `setup_intro_pending` (boolean, default false). Existing clubs keep NULL / `[]` / false (no backfill, they get no automatic intro). See [Club setup progress](#club-setup-progress-wave-17) |
 
 #### Verifying the Wave 7 migrations (B12)
 

@@ -90,6 +90,12 @@ export const clubSettings = pgTable("club_settings", {
   // Wave 15 E5: search engines may index the live public page (website `noindex` otherwise) and it is listed in the club sitemap.
   // Default on (PO decision); only effective while the page is live and the club is not suspended.
   publicIndexingEnabled: boolean("public_indexing_enabled").notNull().default(true),
+  // Wave 17 B2: club setup progress. `setup_dismissed_at` hides the checklist for the whole club (NULL = shown);
+  // `setup_acknowledged` lists the step keys the board confirmed with "Habe ich geprueft" (only ackable keys, see lib/club-setup.ts);
+  // `setup_intro_pending` is set when a club is approved so the intro shows the setup once (cleared by PATCH introSeen).
+  setupDismissedAt: timestamp("setup_dismissed_at", { withTimezone: true }),
+  setupAcknowledged: jsonb("setup_acknowledged").$type<string[]>().notNull().default([]),
+  setupIntroPending: boolean("setup_intro_pending").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
