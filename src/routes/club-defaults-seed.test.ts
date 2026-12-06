@@ -12,7 +12,6 @@ import { clubRegistrations, type ClubRegistrationRow } from "../db/schema/club-r
 import { clubSettings } from "../db/schema/club-settings.js";
 import { forms, formVersions } from "../db/schema/forms.js";
 import { registrationDefaults, seedClubDefaults } from "../lib/club-defaults.js";
-import { defaultSignature } from "../lib/club-setup.js";
 import { toAppError } from "../lib/errors.js";
 import { adminClubRegistrationRoutes } from "./admin-club-registrations.js";
 import { clubSetupRoutes } from "./club-setup.js";
@@ -81,8 +80,6 @@ describe("registrationDefaults (pure)", () => {
       letterheadAddress: "Weg 1, 63619 Bad Orb",
       letterheadRegister: "Amtsgericht Hanau, VR 12",
       privacyController: "Muster e. V., Weg 1, 63619 Bad Orb",
-      senderName: "Muster e. V.",
-      signature: "Mit sportlichen Grüßen\nIhr Vorstand\nMuster e. V.",
     });
     expect(registrationDefaults({ ...base, legalForm: "nicht_eingetragen" }).letterheadRegister).toBeNull();
     expect(registrationDefaults({ ...base, legalForm: "sonstige" }).letterheadRegister).toBeNull();
@@ -92,12 +89,10 @@ describe("registrationDefaults (pure)", () => {
 });
 
 describe("approval seeds the club defaults", () => {
-  it("creates categories, the standard forms with the exit form, sender, signature, letterhead, register and controller", async () => {
+  it("creates categories, the standard forms with the exit form, letterhead, register and controller (no sender, no signature)", async () => {
     const { clubId, clubName } = await approved("full");
     const settings = (await db.query.clubSettings.findFirst({ where: eq(clubSettings.clubId, clubId) }))!;
     expect(settings).toMatchObject({
-      senderName: clubName,
-      signature: defaultSignature(clubName),
       letterheadAddress: "Hauptstr. 1, 63619 Bad Orb",
       letterheadRegister: expect.stringMatching(/^Amtsgericht Hanau, VR \d+$/),
       privacyController: `${clubName}, Hauptstr. 1, 63619 Bad Orb`,
@@ -106,6 +101,8 @@ describe("approval seeds the club defaults", () => {
       setupAcknowledged: [],
     });
     // D10: no contact, no representatives, no logo, nothing else.
+    expect(settings.senderName).toBeNull();
+    expect(settings.signature).toBeNull();
     expect(settings.privacyContact).toBeNull();
     expect(settings.letterheadRepresentatives).toBeNull();
     expect(settings.letterheadContact).toBeNull();
@@ -134,7 +131,11 @@ describe("approval seeds the club defaults", () => {
     const { data } = (await res.json()) as { data: { steps: Array<{ key: string; state: string }>; introPending: boolean; progress: { done: number; total: number } } };
     const state = Object.fromEntries(data.steps.map((s) => [s.key, s.state]));
     expect(data.introPending).toBe(true);
-    expect(state).toMatchObject({ exit_form: "default", mail_sender: "default", categories: "default", roles: "default", calendar: "default", letterhead: "custom", privacy_notice: "open", logo: "open", members: "open", departments: "open" });
+    expect(state).toMatchObject({ exit_form: "default", mail_sender: "default", categories: "default", roles: "default", calendar: "default", letterhead: "default", privacy_notice: "open", logo: "open", members: "open", departments: "open" });
+    // Adjusting the letterhead (or adding a representative) turns the step into "angepasst".
+    await db.update(clubSettings).set({ letterheadRepresentatives: "Vorsitz: Max Muster" }).where(eq(clubSettings.clubId, clubId));
+    const custom = (await (await call(founder, `/clubs/${clubId}/setup`)).json()) as { data: { steps: Array<{ key: string; state: string }> } };
+    expect(custom.data.steps.find((x) => x.key === "letterhead")!.state).toBe("custom");
     // The intro flag is cleared by the founder and stays cleared.
     expect(((await (await call(founder, `/clubs/${clubId}/setup`, { method: "PATCH", body: { introSeen: true } })).json()) as { data: { introPending: boolean } }).data.introPending).toBe(false);
   });

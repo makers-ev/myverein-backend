@@ -12,7 +12,7 @@ import { clubAnnouncements } from "../db/schema/communication.js";
 import { documentFolders } from "../db/schema/documents.js";
 import { forms, formVersions, memberFieldDefinitions } from "../db/schema/forms.js";
 import { locations } from "../db/schema/locations.js";
-import { buildSetupView, deriveSetupStates, defaultSignature, SETUP_STEPS, type SetupFacts } from "../lib/club-setup.js";
+import { buildSetupView, deriveSetupStates, SETUP_STEPS, type SetupFacts } from "../lib/club-setup.js";
 import { clubOverviewRoutes } from "./club-overview.js";
 import { clubSetupRoutes } from "./club-setup.js";
 import { createEventFixture, type EventFixture, type TestUser } from "./event-test-support.js";
@@ -93,11 +93,11 @@ describe("GET /clubs/:clubId/setup", () => {
       members: "custom", // more than one visible person
       categories: "default",
       profile_fields: "open",
-      exit_form: "open", // the standard forms are created lazily or by the seed, not by a read
+      exit_form: "default", // the runtime standard exit form always applies
       privacy_notice: "open",
       consents: "default",
       retention: "default",
-      mail_sender: "open",
+      mail_sender: "default", // the runtime fallback (club name) applies
       calendar: "default", // calendars exist, no event yet
       location: "open",
       documents: "open",
@@ -163,15 +163,15 @@ describe("GET /clubs/:clubId/setup", () => {
     expect(stateOf(await view(), "public_page").state).toBe("open");
   });
 
-  it("tells the seeded mail sender (default) from an adjusted one (custom)", async () => {
+  it("tells the runtime fallback of the mail sender (default) from an adjusted one (custom)", async () => {
     const clubId = fx.clubId;
-    const club = (await db.query.organization.findFirst({ where: (t, { eq: e }) => e(t.id, clubId) }))!;
-    await db.update(clubSettings).set({ senderName: club.name, signature: defaultSignature(club.name) }).where(eq(clubSettings.clubId, clubId));
     expect(stateOf(await view(), "mail_sender").state).toBe("default");
     await db.update(clubSettings).set({ signature: "Sportliche Gruesse, der Vorstand" }).where(eq(clubSettings.clubId, clubId));
     expect(stateOf(await view(), "mail_sender").state).toBe("custom");
+    await db.update(clubSettings).set({ senderName: "Vorstand", signature: null }).where(eq(clubSettings.clubId, clubId));
+    expect(stateOf(await view(), "mail_sender").state).toBe("custom");
     await db.update(clubSettings).set({ senderName: null, signature: null }).where(eq(clubSettings.clubId, clubId));
-    expect(stateOf(await view(), "mail_sender").state).toBe("open");
+    expect(stateOf(await view(), "mail_sender").state).toBe("default");
   });
 
   it("only counts the visible people for members (the founder alone is not enough)", async () => {
@@ -231,6 +231,16 @@ describe("PATCH /clubs/:clubId/setup", () => {
     }
   });
 
+  it("answers 403 (never 422) to a caller without the right, even for a broken body, and 422 for the same key in both lists", async () => {
+    for (const who of [fx.users.member1, kassenwart, fx.users.trainerA]) {
+      expect((await patch(who, { nonsense: true })).status).toBe(403);
+      expect((await patch(who, {})).status).toBe(403);
+    }
+    const res = await patch(fx.users.board, { acknowledge: ["roles"], unacknowledge: ["roles"] });
+    expect(res.status).toBe(422);
+    expect((await fx.json<{ error: { details: { code: string } } }>(res)).error.details.code).toBe("conflicting_keys");
+  });
+
   it("answers 422 not_ackable for measurable steps (acknowledge and unacknowledge) and changes nothing", async () => {
     for (const body of [{ acknowledge: ["logo"] }, { acknowledge: ["roles", "members"] }, { unacknowledge: ["public_page"] }]) {
       const res = await patch(fx.users.board, body);
@@ -266,6 +276,15 @@ describe("PATCH /clubs/:clubId/setup", () => {
     const res = await fx.json<{ data: Setup }>(await patch(fx.users.board, { unacknowledge: ["roles", "categories"] }));
     expect(stateOf(res.data, "roles")).toMatchObject({ state: "default", acknowledged: false });
     expect(stateOf(res.data, "categories").state).toBe("default");
+  });
+
+  it("logs the effective difference, not the requested keys", async () => {
+    await patch(fx.users.board, { acknowledge: ["roles"] });
+    await patch(fx.users.board, { acknowledge: ["roles", "retention"], unacknowledge: ["documents"] });
+    const rows = await db.select().from(auditLog).where(and(eq(auditLog.clubId, fx.clubId), eq(auditLog.eventType, "club_setup.update")));
+    const last = rows.find((r) => JSON.stringify((r.payload as { acknowledged: string[] }).acknowledged) === '["retention"]')!;
+    expect(last.payload).toMatchObject({ acknowledged: ["retention"], unacknowledged: [], changedFields: ["acknowledged"] });
+    await patch(fx.users.board, { unacknowledge: ["roles", "retention"] });
   });
 
   it("denies the Schriftfuehrer to confirm steps whose target they may not edit, but lets them confirm their own", async () => {
@@ -312,7 +331,7 @@ describe("PATCH /clubs/:clubId/setup", () => {
     await db.update(clubSettings).set({ senderName: "GEHEIMER-ABSENDER", privacyContact: "geheim@example.org", letterheadAddress: "Geheimweg 7" }).where(eq(clubSettings.clubId, fx.clubId));
     await patch(fx.users.board, { acknowledge: ["retention"], dismissed: true });
     const rows = await db.select().from(auditLog).where(and(eq(auditLog.clubId, fx.clubId), eq(auditLog.eventType, "club_setup.update")));
-    const last = rows.find((r) => JSON.stringify(r.payload).includes("retention"))!;
+    const last = rows.find((r) => ((r.payload as { acknowledged?: string[] }).acknowledged ?? []).includes("retention") && (r.payload as { changedFields: string[] }).changedFields.includes("dismissed"))!;
     expect(last.payload).toMatchObject({ clubId: fx.clubId, changedBy: fx.users.board.memberId, changedFields: ["acknowledged", "dismissed"], acknowledged: ["retention"], unacknowledged: [] });
     expect(JSON.stringify(rows.map((r) => r.payload))).not.toMatch(/GEHEIMER|geheim@|Geheimweg/);
     await patch(fx.users.board, { unacknowledge: ["retention"], dismissed: false });
@@ -377,7 +396,8 @@ describe("GET /clubs/:clubId/today (backwards compatibility)", () => {
 function baseFacts(over: Partial<SetupFacts> = {}): SetupFacts {
   return {
     clubName: "Test e. V.",
-    settings: { brandLogoKey: null, letterheadAddress: null, noticePeriodDays: null, noticeMode: null, privacyController: null, privacyContact: null, senderName: null, signature: null, publicProfileEnabled: false, acknowledged: [] },
+    settings: { brandLogoKey: null, letterheadAddress: null, letterheadExtrasSet: false, noticePeriodDays: null, noticeMode: null, privacyController: null, privacyContact: null, senderName: null, signature: null, publicProfileEnabled: false, acknowledged: [] },
+    seededLetterheadAddress: null,
     hasDepartment: false,
     hasRole: false,
     hasOtherMember: false,
@@ -396,9 +416,10 @@ function baseFacts(over: Partial<SetupFacts> = {}): SetupFacts {
 }
 
 describe("deriveSetupStates (pure)", () => {
-  it("is all open without any data, except the platform standards", () => {
+  it("is open without any data, except the standards that always apply (consents, retention, exit form, mail sender)", () => {
     const states = deriveSetupStates(baseFacts());
-    expect(Object.entries(states).filter(([, v]) => v !== "open").map(([k]) => k).sort()).toEqual(["consents", "retention"]);
+    expect(Object.entries(states).filter(([, v]) => v !== "open").map(([k]) => k).sort()).toEqual(["consents", "exit_form", "mail_sender", "retention"]);
+    expect(Object.values(states).filter((v) => v === "custom")).toHaveLength(0);
   });
 
   it("ignores acknowledgements of steps that cannot be confirmed and stale keys", () => {
@@ -406,6 +427,17 @@ describe("deriveSetupStates (pure)", () => {
     const view = buildSetupView(f, ["vorsitz"], null, false);
     expect(view.steps.find((s) => s.key === "logo")).toMatchObject({ state: "open", acknowledged: false });
     expect(view.progress.done).toBe(0);
+  });
+
+  it("derives the letterhead: open when empty, default for the seeded address alone, custom otherwise", () => {
+    const withSettings = (over: Partial<SetupFacts["settings"]>, seeded: string | null = "Weg 1, 63619 Bad Orb") => baseFacts({ seededLetterheadAddress: seeded, settings: { ...baseFacts().settings, ...over } });
+    expect(deriveSetupStates(withSettings({})).letterhead).toBe("open");
+    expect(deriveSetupStates(withSettings({ letterheadExtrasSet: true })).letterhead).toBe("open"); // no address, nothing to adjust
+    expect(deriveSetupStates(withSettings({ letterheadAddress: "Weg 1, 63619 Bad Orb" })).letterhead).toBe("default");
+    expect(deriveSetupStates(withSettings({ letterheadAddress: " Weg 1, 63619 Bad Orb " })).letterhead).toBe("default");
+    expect(deriveSetupStates(withSettings({ letterheadAddress: "Weg 1, 63619 Bad Orb", letterheadExtrasSet: true })).letterhead).toBe("custom");
+    expect(deriveSetupStates(withSettings({ letterheadAddress: "Anderer Weg 2" })).letterhead).toBe("custom");
+    expect(deriveSetupStates(withSettings({ letterheadAddress: "Weg 1, 63619 Bad Orb" }, null)).letterhead).toBe("custom"); // old club: no seed to compare with
   });
 
   it("counts only required steps with state custom as done", () => {

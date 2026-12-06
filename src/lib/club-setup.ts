@@ -1,9 +1,10 @@
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 
 import { member, organization } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { calendars } from "../db/schema/calendars.js";
 import { clubMembers, memberCategories } from "../db/schema/club-members.js";
+import { clubRegistrations } from "../db/schema/club-registrations.js";
 import { clubPrivacyNotices } from "../db/schema/club-privacy-notices.js";
 import { clubPublicProfiles } from "../db/schema/club-public-profiles.js";
 import { clubRoles } from "../db/schema/club-roles.js";
@@ -14,6 +15,7 @@ import { documentFolders } from "../db/schema/documents.js";
 import { events } from "../db/schema/events.js";
 import { forms, formVersions, memberFieldDefinitions } from "../db/schema/forms.js";
 import { locations } from "../db/schema/locations.js";
+import { registrationDefaults } from "./club-defaults.js";
 import { hasClubPermission, type ClubPermission } from "./club-permissions.js";
 import { todayBerlin } from "./member-lifecycle.js";
 import { visibleStatusCondition } from "./member-read-scope.js";
@@ -81,17 +83,14 @@ export interface SetupView {
   introPending: boolean;
 }
 
-/** Standard signature of a club mail (seeded when a club is approved; "Standard aktiv" while it is unchanged). */
-export function defaultSignature(clubName: string): string {
-  return `Mit sportlichen Grüßen\nIhr Vorstand\n${clubName}`;
-}
-
 /** Everything the states are derived from. Booleans and the few values needed for a comparison; never leaves this module. */
 export interface SetupFacts {
   clubName: string;
   settings: {
     brandLogoKey: string | null;
     letterheadAddress: string | null;
+    /** Any of representatives / contact / footer of the letterhead is filled. */
+    letterheadExtrasSet: boolean;
     noticePeriodDays: number | null;
     noticeMode: string | null;
     privacyController: string | null;
@@ -101,6 +100,8 @@ export interface SetupFacts {
     publicProfileEnabled: boolean;
     acknowledged: string[];
   };
+  /** Letterhead address the seed wrote from the approved founding application (null: no approved application, e.g. an old club). */
+  seededLetterheadAddress: string | null;
   hasDepartment: boolean;
   hasRole: boolean;
   hasOtherMember: boolean;
@@ -124,24 +125,22 @@ export function deriveSetupStates(f: SetupFacts): Record<ClubSetupKey, SetupStat
   const s = f.settings;
   const acked = (key: ClubSetupKey) => s.acknowledged.includes(key);
   const flag = (done: boolean, standardExists: boolean): SetupState => (done ? "custom" : standardExists ? "default" : "open");
-  // Mail sender: seeded values (club name, standard signature) are the standard; anything else is "angepasst"; nothing set is open.
-  const senderSet = filled(s.senderName);
-  const signatureSet = filled(s.signature);
-  const senderChanged = (senderSet && s.senderName!.trim() !== f.clubName.trim()) || (signatureSet && s.signature!.trim() !== defaultSignature(f.clubName).trim());
   return {
     logo: flag(filled(s.brandLogoKey), false),
-    letterhead: flag(filled(s.letterheadAddress), false),
+    // Only the value taken over from the founding application (and nothing else) is the standard; anything else is "angepasst".
+    letterhead: !filled(s.letterheadAddress) ? "open" : s.letterheadAddress!.trim() === f.seededLetterheadAddress?.trim() && !s.letterheadExtrasSet ? "default" : "custom",
     departments: flag(f.hasDepartment, false),
     roles: flag(acked("roles"), f.hasRole),
     members: flag(f.hasOtherMember, false),
     categories: flag(acked("categories"), f.hasCategory),
     profile_fields: flag(f.hasProfileField, false),
-    exit_form: flag(acked("exit_form") || (f.exitFormVersion ?? 0) > 1 || s.noticePeriodDays !== null || filled(s.noticeMode), f.exitFormVersion !== null),
+    exit_form: flag(acked("exit_form") || (f.exitFormVersion ?? 0) > 1 || s.noticePeriodDays !== null || filled(s.noticeMode), true),
     privacy_notice: flag(f.hasPublishedPrivacyNotice && filled(s.privacyController) && filled(s.privacyContact), false),
     // The standard purposes and the platform retention periods live in code, so a standard always applies.
     consents: flag(acked("consents"), true),
     retention: flag(acked("retention"), true),
-    mail_sender: flag(senderChanged, senderSet || signatureSet),
+    // The runtime fallback (club name as sender) always applies; a set name or signature is "angepasst".
+    mail_sender: flag(filled(s.senderName) || filled(s.signature), true),
     calendar: flag(f.hasEvent, f.hasCalendar),
     location: flag(f.hasLocation, false),
     documents: flag(acked("documents"), f.hasFolder),
@@ -177,9 +176,10 @@ const exists = async (q: PromiseLike<unknown[]>): Promise<boolean> => (await q).
 
 /** Loads the facts with parallel existence probes (LIMIT 1/2, no counts). Read-only. */
 export async function loadSetupFacts(clubId: string): Promise<{ facts: SetupFacts; dismissedAt: Date | null; introPending: boolean }> {
-  const [org, row, ...probes] = await Promise.all([
+  const [org, row, approvedReg, ...probes] = await Promise.all([
     db.select({ name: organization.name }).from(organization).where(eq(organization.id, clubId)).limit(1),
     db.select().from(clubSettings).where(eq(clubSettings.clubId, clubId)).limit(1),
+    db.select().from(clubRegistrations).where(and(eq(clubRegistrations.clubId, clubId), eq(clubRegistrations.status, "approved"))).limit(1),
     exists(db.select({ one: sql`1` }).from(departments).where(eq(departments.clubId, clubId)).limit(1)),
     exists(db.select({ one: sql`1` }).from(clubRoles).innerJoin(member, eq(member.id, clubRoles.memberId)).where(eq(member.organizationId, clubId)).limit(1)),
     // "Members" is done once somebody besides the founder is in the club (LIMIT 2).
@@ -191,6 +191,7 @@ export async function loadSetupFacts(clubId: string): Promise<{ facts: SetupFact
       .from(forms)
       .innerJoin(formVersions, eq(formVersions.formId, forms.id))
       .where(and(eq(forms.clubId, clubId), eq(forms.purpose, "austritt"), isNull(forms.archivedAt), eq(formVersions.status, "published")))
+      .orderBy(desc(formVersions.version))
       .limit(1),
     exists(db.select({ one: sql`1` }).from(clubPrivacyNotices).where(and(eq(clubPrivacyNotices.clubId, clubId), isNotNull(clubPrivacyNotices.publishedAt))).limit(1)),
     exists(db.select({ one: sql`1` }).from(calendars).where(eq(calendars.clubId, clubId)).limit(1)),
@@ -211,6 +212,7 @@ export async function loadSetupFacts(clubId: string): Promise<{ facts: SetupFact
       settings: {
         brandLogoKey: s?.brandLogoKey ?? null,
         letterheadAddress: s?.letterheadAddress ?? null,
+        letterheadExtrasSet: filled(s?.letterheadRepresentatives) || filled(s?.letterheadContact) || filled(s?.letterheadFooter),
         noticePeriodDays: s?.noticePeriodDays ?? null,
         noticeMode: s?.noticeMode ?? null,
         privacyController: s?.privacyController ?? null,
@@ -220,6 +222,7 @@ export async function loadSetupFacts(clubId: string): Promise<{ facts: SetupFact
         publicProfileEnabled: s?.publicProfileEnabled ?? false,
         acknowledged,
       },
+      seededLetterheadAddress: approvedReg[0] ? registrationDefaults(approvedReg[0]).letterheadAddress : null,
       hasDepartment,
       hasRole,
       hasOtherMember,

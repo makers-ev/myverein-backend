@@ -51,6 +51,11 @@ clubSetupRoutes.get("/:clubId/setup", async (c) => {
 
 clubSetupRoutes.patch(
   "/:clubId/setup",
+  // Rights before the body is looked at: a caller without club_info:write gets 403, never a 422 that reveals the schema.
+  async (c, next) => {
+    requireSetupAccess(c);
+    await next();
+  },
   zValidator("json", patchSchema, (result) => {
     if (!result.success) throw new ValidationError("Invalid request body", { details: result.error.issues });
   }),
@@ -61,6 +66,7 @@ clubSetupRoutes.patch(
     const body = c.req.valid("json");
     const add = [...new Set(body.acknowledge ?? [])];
     const remove = [...new Set(body.unacknowledge ?? [])];
+    if (add.some((k) => remove.includes(k))) throw new ValidationError("A step cannot be acknowledged and unacknowledged at once", { details: { code: "conflicting_keys" } });
 
     // Only steps that cannot be measured from data can be confirmed by hand (one line so the error-code scan finds it).
     const notAckable = [...add, ...remove].filter((k) => !ACKABLE_SETUP_KEYS.includes(k));
@@ -83,6 +89,9 @@ clubSetupRoutes.patch(
       for (const key of remove) current.delete(key);
       const acknowledged = CLUB_SETUP_KEYS.filter((k) => current.has(k));
 
+      const before = new Set(stored);
+      const added = acknowledged.filter((k) => !before.has(k));
+      const removed = stored.filter((k) => !current.has(k)).sort() as ClubSetupKey[];
       const changed: string[] = [];
       const set: Partial<typeof clubSettings.$inferInsert> = {};
       if (JSON.stringify(acknowledged) !== JSON.stringify(CLUB_SETUP_KEYS.filter((k) => stored.includes(k)))) {
@@ -102,7 +111,7 @@ clubSetupRoutes.patch(
       await writeAudit(tx, {
         eventType: "club_setup.update",
         subjectId: clubId,
-        payload: { clubId, changedBy: c.get("membership").id, changedFields: changed, acknowledged: add as ClubSetupKey[], unacknowledged: remove as ClubSetupKey[] },
+        payload: { clubId, changedBy: c.get("membership").id, changedFields: changed, acknowledged: added, unacknowledged: removed },
       });
     });
 

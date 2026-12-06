@@ -320,7 +320,6 @@ const SUSPENSION_EXEMPT: Record<string, string> = {
 
 /** Routes that may answer 404 instead of 403 (the resource is resolved/scoped before the permission check). */
 const MAY_BE_404: Record<string, string> = {
-  "PATCH /clubs/:clubId/setup": "the matrix fills the club id of the path with a random id, so clubGuard answers 404 (not a member); the 403 for members, guests, Kassenwart, trainers is asserted in club-setup.test.ts",
   "PUT /documents/:id/legal-hold": "same as the document PATCH (needs verwalten on the folder)",
   "PUT /member-documents/:memberId/:docId/legal-hold": "the subject is resolved first (strangers 404); the person themselves and the board without documents:manage get 403",
   "POST /acknowledgements/requests": "the document is resolved first: one the caller cannot manage (schreiben) is 404, no existence leak; asserted in acknowledgements.test.ts",
@@ -451,8 +450,8 @@ const SAMPLE_BODIES: Record<string, unknown> = {
   "POST /external-access/accounts/:memberId/assignments": { title: "Reinigung", validFrom: "2030-01-01T08:00:00Z", validUntil: "2030-01-01T12:00:00Z" },
 };
 
-function fillParams(path: string) {
-  return path.replace(/:(\w+)(\{[^}]*\})?/g, (_m, name: string) => (name === "slug" ? "about" : randomUUID()));
+function fillParams(path: string, clubId?: string) {
+  return path.replace(/:(\w+)(\{[^}]*\})?/g, (_m, name: string) => (name === "slug" ? "about" : name === "clubId" && clubId ? clubId : randomUUID()));
 }
 
 describe("rights matrix (deny-by-default for the implicit role mitglied)", () => {
@@ -566,7 +565,7 @@ describe("rights matrix (deny-by-default for the implicit role mitglied)", () =>
     for (const key of writes) {
       if (key in SELF_SERVICE) continue;
       const [method, path] = key.split(" ");
-      const res = await req(fillParams(path), cookie, { method, body: SAMPLE_BODIES[key] ?? {} });
+      const res = await req(fillParams(path, clubId), cookie, { method, body: SAMPLE_BODIES[key] ?? {} });
       checked += 1;
       // adminGuard (src/middleware/session-guard.ts) answers an authenticated NON-admin with 401 "Admin privileges
       // required" (legacy contract of the admin dashboard); the sessions were verified above, so 401 cannot be a dead session.
