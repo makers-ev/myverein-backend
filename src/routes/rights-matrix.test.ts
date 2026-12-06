@@ -24,6 +24,7 @@ import { adminClubRoutes } from "./admin-clubs.js";
 import { adminUserRoutes } from "./admin-users.js";
 import { clubStatsRoutes } from "./club-stats.js";
 import { clubOverviewRoutes } from "./club-overview.js";
+import { clubSetupRoutes } from "./club-setup.js";
 import { clubExitRequestRoutes } from "./club-exit-requests.js";
 import { clubAnnouncementRoutes, clubInboxRoutes } from "./club-announcements.js";
 import { notificationPreferenceRoutes, unsubscribeRoutes } from "./notification-preferences.js";
@@ -135,6 +136,7 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/club-privacy-notices", "clubPrivacyNoticeRoutes", clubPrivacyNoticeRoutes],
   ["/clubs", "clubNoticeBySlugRoutes", clubNoticeBySlugRoutes],
   ["/clubs", "clubOverviewRoutes", clubOverviewRoutes],
+  ["/clubs", "clubSetupRoutes", clubSetupRoutes],
   ["/retention-policies", "retentionPolicyRoutes", retentionPolicyRoutes],
   ["/admin/notifications", "adminNotificationRoutes", adminNotificationRoutes],
   ["/admin/notification-templates", "adminNotificationTemplateRoutes", adminNotificationTemplateRoutes],
@@ -318,6 +320,7 @@ const SUSPENSION_EXEMPT: Record<string, string> = {
 
 /** Routes that may answer 404 instead of 403 (the resource is resolved/scoped before the permission check). */
 const MAY_BE_404: Record<string, string> = {
+  "PATCH /clubs/:clubId/setup": "the matrix fills the club id of the path with a random id, so clubGuard answers 404 (not a member); the 403 for members, guests, Kassenwart, trainers is asserted in club-setup.test.ts",
   "PUT /documents/:id/legal-hold": "same as the document PATCH (needs verwalten on the folder)",
   "PUT /member-documents/:memberId/:docId/legal-hold": "the subject is resolved first (strangers 404); the person themselves and the board without documents:manage get 403",
   "POST /acknowledgements/requests": "the document is resolved first: one the caller cannot manage (schreiben) is 404, no existence leak; asserted in acknowledgements.test.ts",
