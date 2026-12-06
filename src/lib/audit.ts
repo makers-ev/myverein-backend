@@ -104,6 +104,8 @@ export const AUDIT_EVENTS = {
   "club_storage.quota_update": spec(["actor", "clubId", "quotaBytes"]),
   "club_settings.assembly_update": spec(["changedBy", "changedFields", "clubId"]),
   "club_settings.update": spec(["changedBy", "changedFields", "clubId"]),
+  // Wave 17 B1: club setup progress. Step keys and flags only (never content); `changedFields` names which of the four inputs changed.
+  "club_setup.update": spec(["acknowledged", "changedBy", "changedFields", "clubId", "unacknowledged"]),
   "consent.grant": spec(["clubId", "clubMemberId", "givenBy", "purposeId", "textVersionId", "via"], "clubMemberId"),
   "consent.revoke": spec(["clubId", "clubMemberId", "givenBy", "purposeId", "textVersionId", "via"], "clubMemberId"),
   "consent_purpose.create": spec(["clubId", "key"]),
