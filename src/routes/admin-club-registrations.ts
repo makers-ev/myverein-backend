@@ -10,6 +10,7 @@ import { registerCheckOf } from "../lib/club-platform.js";
 import { clubRoles } from "../db/schema/club-roles.js";
 import { clubRegistrations, REGISTRATION_STATUSES, type ClubRegistrationRow } from "../db/schema/club-registrations.js";
 import { ensureDefaultCalendar } from "../lib/calendar-defaults.js";
+import { seedClubDefaults } from "../lib/club-defaults.js";
 import { hasClubPermission } from "../lib/club-permissions.js";
 import {
   inBackground,
@@ -310,6 +311,8 @@ adminClubRegistrationRoutes.post("/:id/approve", async (c) => {
       await tx.insert(clubRoles).values({ memberId: owner.id, roleType: reg.claimedRole });
       // Every club starts with its club-wide standard calendar, so events can be created from day one.
       await ensureDefaultCalendar(org.id, { createdBy: reg.userId, source: "club_creation", executor: tx });
+      // Standard categories/forms (exit form), mail sender, letterhead and controller from the application; raises the setup intro flag (Wave 17).
+      await seedClubDefaults(org.id, decided, tx);
 
       await writeAudit(tx, {
         eventType: "club_registration.approve",

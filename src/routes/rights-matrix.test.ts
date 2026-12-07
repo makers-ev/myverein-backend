@@ -24,6 +24,7 @@ import { adminClubRoutes } from "./admin-clubs.js";
 import { adminUserRoutes } from "./admin-users.js";
 import { clubStatsRoutes } from "./club-stats.js";
 import { clubOverviewRoutes } from "./club-overview.js";
+import { clubSetupRoutes } from "./club-setup.js";
 import { clubExitRequestRoutes } from "./club-exit-requests.js";
 import { clubAnnouncementRoutes, clubInboxRoutes } from "./club-announcements.js";
 import { notificationPreferenceRoutes, unsubscribeRoutes } from "./notification-preferences.js";
@@ -135,6 +136,7 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/club-privacy-notices", "clubPrivacyNoticeRoutes", clubPrivacyNoticeRoutes],
   ["/clubs", "clubNoticeBySlugRoutes", clubNoticeBySlugRoutes],
   ["/clubs", "clubOverviewRoutes", clubOverviewRoutes],
+  ["/clubs", "clubSetupRoutes", clubSetupRoutes],
   ["/retention-policies", "retentionPolicyRoutes", retentionPolicyRoutes],
   ["/admin/notifications", "adminNotificationRoutes", adminNotificationRoutes],
   ["/admin/notification-templates", "adminNotificationTemplateRoutes", adminNotificationTemplateRoutes],
@@ -448,8 +450,8 @@ const SAMPLE_BODIES: Record<string, unknown> = {
   "POST /external-access/accounts/:memberId/assignments": { title: "Reinigung", validFrom: "2030-01-01T08:00:00Z", validUntil: "2030-01-01T12:00:00Z" },
 };
 
-function fillParams(path: string) {
-  return path.replace(/:(\w+)(\{[^}]*\})?/g, (_m, name: string) => (name === "slug" ? "about" : randomUUID()));
+function fillParams(path: string, clubId?: string) {
+  return path.replace(/:(\w+)(\{[^}]*\})?/g, (_m, name: string) => (name === "slug" ? "about" : name === "clubId" && clubId ? clubId : randomUUID()));
 }
 
 describe("rights matrix (deny-by-default for the implicit role mitglied)", () => {
@@ -563,7 +565,7 @@ describe("rights matrix (deny-by-default for the implicit role mitglied)", () =>
     for (const key of writes) {
       if (key in SELF_SERVICE) continue;
       const [method, path] = key.split(" ");
-      const res = await req(fillParams(path), cookie, { method, body: SAMPLE_BODIES[key] ?? {} });
+      const res = await req(fillParams(path, clubId), cookie, { method, body: SAMPLE_BODIES[key] ?? {} });
       checked += 1;
       // adminGuard (src/middleware/session-guard.ts) answers an authenticated NON-admin with 401 "Admin privileges
       // required" (legacy contract of the admin dashboard); the sessions were verified above, so 401 cannot be a dead session.
