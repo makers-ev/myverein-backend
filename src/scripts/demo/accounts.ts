@@ -24,7 +24,6 @@ interface AccountSpec {
 
 /** Every demo login. `orgRole` null = no membership in the demo club. */
 export const ACCOUNT_SPECS: readonly AccountSpec[] = [
-  { key: "admin", local: "admin", name: "Plattform Admin", purpose: "Plattform-Administration (Vereinsgründungen, Jobs, E-Mail-Protokoll, AV-Vertrag)", orgRole: null, platformRole: "admin" },
   { key: "vorsitz", local: "vorsitz", name: "Heike Brandt", purpose: "Vorsitzende: alle Vorstandsrechte, Eigentümerin des Vereins; Stundenbericht mit Beträgen, bestätigt Zeiten, pflegt Stundensätze", orgRole: "owner" },
   { key: "stellv", local: "stellv.vorsitz", name: "Thomas Lindner", purpose: "Stellvertretender Vorsitzender: dieselben Rechte wie die Vorsitzende", orgRole: "admin" },
   { key: "kasse", local: "kassenwart", name: "Monika Schäfer", purpose: "Kassenwartin: sieht sensible Mitgliederdaten und Kennzahlen, Amtszeit läuft bald ab; Stundenbericht mit Beträgen (bestätigt aber nichts)", orgRole: "member" },
@@ -55,8 +54,8 @@ export async function createUsers(ctx: DemoCtx): Promise<void> {
       });
       await db.update(user).set({ emailVerified: true }).where(eq(user.id, created.id));
       row = await db.query.user.findFirst({ where: eq(user.id, created.id) });
-    } else if (!row.emailVerified || (spec.platformRole === "admin" && row.role !== "admin")) {
-      await db.update(user).set({ emailVerified: true, ...(spec.platformRole === "admin" ? { role: "admin" } : {}) }).where(eq(user.id, row.id));
+    } else if (!row.emailVerified) {
+      await db.update(user).set({ emailVerified: true }).where(eq(user.id, row.id));
     }
     if (!row) throw new Error(`createUser succeeded but ${email} cannot be found`);
     ctx.people[spec.key] = {

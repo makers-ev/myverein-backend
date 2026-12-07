@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { auth } from "../auth/auth.js";
 import { organization, user } from "../auth/auth-schema.js";
 import { closeDatabase, db } from "../db/client.js";
+import { clubRoles } from "../db/schema/club-roles.js";
 import { toAppError } from "../lib/errors.js";
 import { myClubRoutes } from "./my-clubs.js";
 
@@ -58,5 +59,21 @@ describe("GET /my-clubs", () => {
     const body = (await res.json()) as { data: Array<{ clubId: string; clubName: string | null }> };
     expect(body.data.some((c) => c.clubId === clubId)).toBe(true);
     expect(body.data.find((c) => c.clubId === clubId)?.clubName).toBe(`My Clubs Test Club ${suffix}`);
+  });
+  it("adds slug and roleTypes per club and keeps the existing fields (Wave 17 B4)", async () => {
+    const owner = await db.query.member.findFirst({ where: (t, { and, eq: e }) => and(e(t.organizationId, clubId), e(t.userId, userId)) });
+    await db.insert(clubRoles).values([
+      { memberId: owner!.id, roleType: "vorsitz" },
+      { memberId: owner!.id, roleType: "kassenwart" },
+    ]);
+    const res = await app.request("/my-clubs", { headers: { cookie } });
+    const body = (await res.json()) as { data: Array<Record<string, unknown>> };
+    const club = body.data.find((c) => c.clubId === clubId)!;
+    expect(club).toMatchObject({ clubId, memberId: owner!.id, clubName: `My Clubs Test Club ${suffix}`, slug: `my-clubs-test-${suffix}`, orgRole: "owner", suspended: false, suspension: null });
+    // Same resolution as clubGuard: the implicit `mitglied` first, then the stored roles.
+    expect(club.roleTypes).toEqual(["mitglied", ...(club.roleTypes as string[]).slice(1)]);
+    expect([...(club.roleTypes as string[])].sort()).toEqual(["kassenwart", "mitglied", "vorsitz"]);
+    // Only the contract keys; no internal ids of the roles.
+    expect(Object.keys(club).sort()).toEqual(["clubId", "clubName", "memberId", "orgRole", "roleTypes", "slug", "suspended", "suspension"]);
   });
 });

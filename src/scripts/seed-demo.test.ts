@@ -156,7 +156,15 @@ describe("seed:demo", () => {
     expect(first.time_entries_confirmed).toBeGreaterThan(first.time_entries_open! + first.time_entries_rejected!);
     expect(first.time_entries_open).toBeGreaterThanOrEqual(1);
     expect(first.time_entries_rejected).toBe(1);
-    expect(first.time_entries_running).toBe(1);
+    expect(first.time_entries_running).toBe(2);
+    expect(first.time_entries_stuck).toBe(1);
+    expect(first.sponsors).toBe(5);
+    expect(first.sponsors_public).toBe(4);
+    expect(first.sponsor_contacts).toBeGreaterThanOrEqual(4);
+    expect(first.public_profile_live).toBe(1);
+    expect(first.leads).toBe(6);
+    expect(first.leads_waitlisted).toBe(3);
+    expect(first.leads_statuses).toBe(4);
     expect(first.time_entries_over_midnight).toBe(1);
     expect(first.time_entries_stempeln).toBeGreaterThan(0);
     expect(first.time_entries_aus_termin).toBeGreaterThan(0);
@@ -171,7 +179,7 @@ describe("seed:demo", () => {
     expect(by.vorsitz!.roles).toContain("vorsitz");
     expect(by.kassenwart!.roles).toContain("kassenwart");
     expect(by["erziehungsberechtigt"]!.account).toBe("guest");
-    expect(by.admin!.account).toBe("Plattform-Admin");
+    expect(by.admin).toBeUndefined();
     expect(rows.length).toBeGreaterThanOrEqual(14);
     const { auth } = await import("../auth/auth.js");
     const signIn = await auth.api.signInEmail({ body: { email: `vorsitz@${opts.emailDomain}`, password: opts.password } });

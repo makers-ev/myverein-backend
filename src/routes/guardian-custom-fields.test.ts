@@ -82,7 +82,8 @@ describe("guardian access to the custom fields of a child", () => {
     const audits = await db.select().from(auditLog).where(and(eq(auditLog.eventType, "member_field.write"), eq(auditLog.subjectId, childId)));
     expect(audits.length).toBeGreaterThanOrEqual(2);
     expect(audits.at(-1)!.payload).toMatchObject({ clubMemberId: childId, changedBy: guardianAccountId, via: "guardian" });
-    expect(JSON.stringify(audits)).not.toContain("152");
+    // The written value must not leak into the audit payload (match whole values only: ids and timestamps may contain "152" by chance).
+    expect(JSON.stringify(audits.map((a) => a.payload))).not.toMatch(/"152"|:152[,}\]]/);
     // The board sees who entered it; a board overwrite resets the marker.
     expect((await fieldsOf(await view(board()))).find((f) => f.key === "mod_sp_trikot")!.enteredBy).toBe("guardian");
     expect((await write(board(), { mod_sp_trikot: "164" })).status).toBe(200);

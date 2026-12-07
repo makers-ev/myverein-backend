@@ -36,7 +36,7 @@ export interface Person {
   name: string;
   /** Short description of the purpose of this login for the summary table / README. */
   purpose: string;
-  /** `member.role` of the account membership; null = no membership in the demo club (platform admin, applicants). */
+  /** `member.role` of the account membership; null = no membership in the demo club (applicants). */
   orgRole: "owner" | "admin" | "member" | "guest" | null;
   /** Platform role (`user.role`). */
   platformRole: "admin" | "user";

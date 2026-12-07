@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 
+import { suspendedClubIds } from "../club-platform.js";
 import { meetingInvitations } from "../../db/schema/assembly.js";
 import { organization } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
@@ -104,6 +105,10 @@ export function pushDataFor(eventKey: string | null, refId: string | null, annou
   } else if (key.startsWith("meeting.") || key === "reminder.rsvp") {
     data.type = "meeting";
     if (refId) data.meetingId = refId;
+  } else if (key.startsWith("time.")) {
+    // Wave 16: the person's own time entry (still running / ended automatically / ended by the board); the app opens time tracking.
+    data.type = "time_entry";
+    if (refId) data.timeEntryId = refId;
   } else if (key.startsWith("reminder.")) {
     data.type = "reminder";
   }
@@ -136,6 +141,10 @@ const GENERIC_TEXT_BY_KEY: Record<string, string> = {
   "absence.reported": "Neue Abwesenheitsmeldung",
   "absence.changed": "Abwesenheitsmeldung geändert",
   "absence.withdrawn": "Abwesenheitsmeldung zurückgezogen",
+  "time.long_running": "Noch eingestempelt?",
+  "time.auto_closed": "Zeiteintrag beendet – bitte prüfen",
+  "time.auto_discarded": "Zeiteintrag verworfen",
+  "time.closed_by_other": "Zeiteintrag beendet – bitte prüfen",
 };
 
 const GENERIC_TEXT_EN: Record<DeliveryContent["template"], string> = {
@@ -160,6 +169,10 @@ const GENERIC_TEXT_BY_KEY_EN: Record<string, string> = {
   "absence.reported": "New absence report",
   "absence.changed": "Absence report changed",
   "absence.withdrawn": "Absence report withdrawn",
+  "time.long_running": "Still clocked in?",
+  "time.auto_closed": "Time entry ended – please check",
+  "time.auto_discarded": "Time entry discarded",
+  "time.closed_by_other": "Time entry ended – please check",
 };
 
 export function genericPushText(eventKey: string | null, template: DeliveryContent["template"], lang: MailLanguage = "de"): string {
@@ -196,7 +209,11 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
   const skipOptout = rows.filter((r) => !skipWithdrawn.includes(r.id) && optedOut.has(r.id)).map((r) => r.id);
   if (skipWithdrawn.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "withdrawn" }).where(and(inArray(messageDeliveries.id, skipWithdrawn), eq(messageDeliveries.status, "queued")));
   if (skipOptout.length) await db.update(messageDeliveries).set({ status: "skipped_optout" }).where(and(inArray(messageDeliveries.id, skipOptout), eq(messageDeliveries.status, "queued")));
-  const skipped = new Set([...skipWithdrawn, ...skipOptout]);
+  // Wave 15 B7: pushes still queued when the club was suspended are not sent.
+  const suspended = await suspendedClubIds([...new Set(rows.map((r) => r.clubId).filter((v): v is string => !!v))]);
+  const skipSuspended = rows.filter((r) => r.clubId !== null && suspended.has(r.clubId) && !skipWithdrawn.includes(r.id) && !skipOptout.includes(r.id)).map((r) => r.id);
+  if (skipSuspended.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "club_suspended" }).where(and(inArray(messageDeliveries.id, skipSuspended), eq(messageDeliveries.status, "queued")));
+  const skipped = new Set([...skipWithdrawn, ...skipOptout, ...skipSuspended]);
   rows = rows.filter((r) => !skipped.has(r.id));
   if (rows.length === 0) return;
 

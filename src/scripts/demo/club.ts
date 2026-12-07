@@ -64,7 +64,6 @@ export async function createClub(ctx: DemoCtx): Promise<void> {
   if (!owner) throw new Error("The founder has no membership");
   vorsitz.memberId = owner.id;
 
-  const admin = accountOf(ctx, "admin");
   const approvedAt = new Date(ctx.now.getTime() - 400 * 86_400_000);
   await db.insert(clubRegistrations).values({
     userId: vorsitz.userId,
@@ -76,13 +75,12 @@ export async function createClub(ctx: DemoCtx): Promise<void> {
     websiteUrl: "https://demo-sportverein-wiesbach.example.org",
     claimedRole: "vorsitz",
     status: "approved",
-    reviewedBy: admin.userId,
     reviewedAt: approvedAt,
     clubId: org.id,
     slugSuggestion: ctx.opts.slug,
     submittedAt: new Date(approvedAt.getTime() - 3 * 86_400_000),
   });
-  // A second, still open registration so the platform admin has something to review.
+  // A second, still open registration so the platform review has something to look at.
   const gruender = accountOf(ctx, "gruender");
   await db.insert(clubRegistrations).values({
     userId: gruender.userId,
@@ -96,7 +94,7 @@ export async function createClub(ctx: DemoCtx): Promise<void> {
     slugSuggestion: "schachfreunde-wiesbach",
     submittedAt: new Date(ctx.now.getTime() - 2 * 86_400_000),
   });
-  await writeAudit(db, { eventType: "club_registration.approve", subjectId: org.id, actorUserId: admin.userId, payload: { clubId: org.id, slug: org.slug, userId: vorsitz.userId, memberId: owner.id, decidedBy: owner.id, claimedRole: "vorsitz" } });
+  await writeAudit(db, { eventType: "club_registration.approve", subjectId: org.id, actorUserId: null, payload: { clubId: org.id, slug: org.slug, userId: vorsitz.userId, memberId: owner.id, decidedBy: owner.id, claimedRole: "vorsitz" } });
   ctx.log(`Verein "${org.name}" angelegt (${org.slug})`);
 }
 
