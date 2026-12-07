@@ -3059,3 +3059,7 @@ See [LICENSE](./LICENSE).
 ---
 
 &copy; [lpj.app](https://github.com/lpj-app). Proprietary -- all rights reserved.
+
+## CI/CD (Jenkins)
+
+`Jenkinsfile` (same flow as the website): branches `staging` and `main` build image `registry.lpj.app/myverein/backend` (`Dockerfile`) with podman, push it to Harbor (`harbor-myverein-ci-push`) and tag `dev-<sha>` (staging) or `<sha>` (main). Only `main` deploys: the pipeline bumps the image in `kubernetes-manifests` (`myverein/overlays/prod`, credential `github-app-lpj-manifests`). The staging deploy to `overlays/test` is prepared but disabled, like in the website. The kustomization must already reference the image name.
