@@ -14,7 +14,8 @@ describe("helper suggestions and reminders", () => {
   let eventId: string;
   let stationId: string;
   const start = new Date(Date.now() + 5 * 24 * HOUR);
-  start.setUTCMinutes(0, 0, 0);
+  // Pin to midday so the 1-3 h shift of the availability test never crosses local midnight (flaky when CI ran late in the evening).
+  start.setUTCHours(10, 0, 0, 0);
   const hours = (n: number) => new Date(start.getTime() + n * HOUR).toISOString();
   const call = (who: { cookie: string }, path: string, method = "GET", body?: unknown) => fx.req(who, `/events/${eventId}/helpers${path}`, { method, ...(body === undefined ? {} : { body }) });
 
