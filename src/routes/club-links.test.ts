@@ -9,6 +9,7 @@ import { organization, user } from "../auth/auth-schema.js";
 import { closeDatabase, db } from "../db/client.js";
 import { auditLog } from "../db/schema/audit-log.js";
 import { clubLinks } from "../db/schema/club-links.js";
+import { clubPlatformStatus } from "../db/schema/club-platform.js";
 import { clubRoles } from "../db/schema/club-roles.js";
 import { toAppError } from "../lib/errors.js";
 import { clubLinkRoutes, MAX_CLUB_LINKS } from "./club-links.js";
@@ -150,6 +151,35 @@ describe("club links routes", () => {
     expect((await call(board.cookie, clubA, `/${cloud.id}`, { method: "PATCH", body: { url: "javascript:alert(1)" } })).status).toBe(422);
     expect((await call(plain.cookie, clubA, `/${cloud.id}`, { method: "PATCH", body: { title: "x" } })).status).toBe(403);
     expect((await call(other.cookie, clubB, `/${cloud.id}`, { method: "PATCH", body: { title: "x" } })).status).toBe(404);
+  });
+
+  it("answers 404 (not 500) for a malformed link id", async () => {
+    expect((await call(board.cookie, clubA, "/not-a-uuid", { method: "PATCH", body: { title: "x" } })).status).toBe(404);
+    expect((await call(board.cookie, clubA, "/not-a-uuid", { method: "DELETE" })).status).toBe(404);
+  });
+
+  it("rejects an address that tries to smuggle a mail recipient", async () => {
+    expect((await create({ title: "Mail", url: "mailto:a%3Fbcc%3Dleak@evil.de" })).res.status).toBe(422);
+    expect((await create({ title: "Mail", url: "mailto:a@b.de?bcc=leak@evil.de" })).res.status).toBe(422);
+  });
+
+  it("locks out external-only roles (sponsor) and a suspended club", async () => {
+    const sponsor = await signUp(`links-sponsor-${suffix}@example.com`, "Sponsor");
+    ids.push(sponsor.userId);
+    await auth.api.addMember({ body: { userId: sponsor.userId, organizationId: clubA, role: "guest" } });
+    const sm = await db.query.member.findFirst({ where: (m, { and, eq }) => and(eq(m.organizationId, clubA), eq(m.userId, sponsor.userId)) });
+    await db.insert(clubRoles).values({ memberId: sm!.id, roleType: "sponsor" });
+    const res = await call(sponsor.cookie, clubA, "");
+    expect(res.status).toBe(403);
+    expect(JSON.stringify(await res.json())).toContain("external_role_restricted");
+
+    await db.insert(clubPlatformStatus).values({ clubId: clubA, suspendedAt: new Date(), suspensionNote: "test" });
+    try {
+      expect((await call(board.cookie, clubA, "")).status).toBe(403);
+      expect((await call(board.cookie, clubA, "", { method: "POST", body: { title: "x", url: "https://example.com" } })).status).toBe(403);
+    } finally {
+      await db.delete(clubPlatformStatus).where(eq(clubPlatformStatus.clubId, clubA));
+    }
   });
 
   it("reorders only with the complete list of ids", async () => {

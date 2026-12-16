@@ -71,6 +71,12 @@ const updateSchema = z.object({
   visibility: visibilityField.optional(),
 });
 
+/** A malformed id is "not found", not a database error (uuid column). */
+function linkIdParam(raw: string): string {
+  if (!z.uuid().safeParse(raw).success) throw new NotFoundError("Link not found");
+  return raw;
+}
+
 const orderSchema = z.object({ ids: z.array(z.uuid()).min(1).max(MAX_CLUB_LINKS) });
 
 clubLinkRoutes.get("/:clubId/links", async (c) => {
@@ -128,7 +134,7 @@ clubLinkRoutes.put("/:clubId/links/order", zValidator("json", orderSchema, inval
 clubLinkRoutes.patch("/:clubId/links/:linkId", zValidator("json", updateSchema, invalid), async (c) => {
   requireWrite(c);
   const clubId = c.get("clubId");
-  const linkId = c.req.param("linkId");
+  const linkId = linkIdParam(c.req.param("linkId"));
   const body = c.req.valid("json");
 
   const existing = await db.query.clubLinks.findFirst({ where: and(eq(clubLinks.id, linkId), eq(clubLinks.clubId, clubId)) });
@@ -137,18 +143,20 @@ clubLinkRoutes.patch("/:clubId/links/:linkId", zValidator("json", updateSchema, 
   const changes = Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined));
   if (Object.keys(changes).length === 0) return c.json({ data: shape(existing, true) });
 
-  const [row] = await db.transaction(async (tx) => {
-    const updated = await tx.update(clubLinks).set({ ...changes, updatedAt: new Date() }).where(and(eq(clubLinks.id, linkId), eq(clubLinks.clubId, clubId))).returning();
+  const row = await db.transaction(async (tx) => {
+    const [updated] = await tx.update(clubLinks).set({ ...changes, updatedAt: new Date() }).where(and(eq(clubLinks.id, linkId), eq(clubLinks.clubId, clubId))).returning();
+    // Deleted between the lookup above and this update.
+    if (!updated) throw new NotFoundError("Link not found");
     await writeAudit(tx, { eventType: "club_link.update", subjectId: linkId, payload: { clubId, changedFields: Object.keys(changes).sort() } });
     return updated;
   });
-  return c.json({ data: shape(row!, true) });
+  return c.json({ data: shape(row, true) });
 });
 
 clubLinkRoutes.delete("/:clubId/links/:linkId", async (c) => {
   requireWrite(c);
   const clubId = c.get("clubId");
-  const linkId = c.req.param("linkId");
+  const linkId = linkIdParam(c.req.param("linkId"));
   const deleted = await db.transaction(async (tx) => {
     const rows = await tx.delete(clubLinks).where(and(eq(clubLinks.id, linkId), eq(clubLinks.clubId, clubId))).returning({ id: clubLinks.id });
     if (rows.length > 0) await writeAudit(tx, { eventType: "club_link.delete", subjectId: linkId, payload: { clubId } });
