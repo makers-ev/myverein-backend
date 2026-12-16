@@ -24,6 +24,7 @@ import { adminClubRoutes } from "./admin-clubs.js";
 import { adminUserRoutes } from "./admin-users.js";
 import { clubStatsRoutes } from "./club-stats.js";
 import { clubOverviewRoutes } from "./club-overview.js";
+import { clubLinkRoutes } from "./club-links.js";
 import { clubSetupRoutes } from "./club-setup.js";
 import { clubExitRequestRoutes } from "./club-exit-requests.js";
 import { clubAnnouncementRoutes, clubInboxRoutes } from "./club-announcements.js";
@@ -137,6 +138,7 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/clubs", "clubNoticeBySlugRoutes", clubNoticeBySlugRoutes],
   ["/clubs", "clubOverviewRoutes", clubOverviewRoutes],
   ["/clubs", "clubSetupRoutes", clubSetupRoutes],
+  ["/clubs", "clubLinkRoutes", clubLinkRoutes],
   ["/retention-policies", "retentionPolicyRoutes", retentionPolicyRoutes],
   ["/admin/notifications", "adminNotificationRoutes", adminNotificationRoutes],
   ["/admin/notification-templates", "adminNotificationTemplateRoutes", adminNotificationTemplateRoutes],
@@ -367,6 +369,8 @@ const GUEST_DENIED_READS: Array<[string, string]> = [
 /** Routes whose body validation runs before the permission check need a valid sample body. Default `{}`. */
 const SOME_ID = "00000000-0000-4000-8000-000000000001";
 const SAMPLE_BODIES: Record<string, unknown> = {
+  "POST /clubs/:clubId/links": { title: "Cloud", url: "https://example.org/cloud" },
+  "PUT /clubs/:clubId/links/order": { ids: ["00000000-0000-4000-8000-000000000001"] },
   "PUT /documents/:id/legal-hold": { active: true },
   "PUT /member-documents/:memberId/:docId/legal-hold": { active: true },
   "POST /member-cards/verify": { token: "mc1.x" },

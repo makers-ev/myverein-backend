@@ -67,6 +67,7 @@ describe("seed:demo", () => {
     expect(first.members_no_voting_category).toBeGreaterThan(0);
     expect(first.status_history).toBeGreaterThanOrEqual(first.members! - 2);
     expect(first.categories).toBeGreaterThanOrEqual(5);
+    expect(first.club_links).toBeGreaterThanOrEqual(3);
     // structure
     expect(first.departments).toBeGreaterThanOrEqual(3);
     expect(first.department_assignments).toBeGreaterThan(20);

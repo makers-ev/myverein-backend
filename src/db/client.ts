@@ -38,6 +38,7 @@ import * as formsSchema from "./schema/forms.js";
 import * as guardianLinksSchema from "./schema/guardian-links.js";
 import * as inventorySchema from "./schema/inventory.js";
 import * as locationLinksSchema from "./schema/location-links.js";
+import * as clubLinksSchema from "./schema/club-links.js";
 import * as locationWifiSchema from "./schema/location-wifi.js";
 import * as locationsSchema from "./schema/locations.js";
 import * as mediaFilesSchema from "./schema/media-files.js";
@@ -108,6 +109,7 @@ export const schema = {
   ...locationsSchema,
   ...locationWifiSchema,
   ...locationLinksSchema,
+  ...clubLinksSchema,
   ...inventorySchema,
   ...formsSchema,
   ...jobsSchema,
