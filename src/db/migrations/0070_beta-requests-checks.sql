@@ -1,0 +1,2 @@
+ALTER TABLE "beta_requests" ADD CONSTRAINT "beta_requests_status_check" CHECK ("beta_requests"."status" IN ('pending', 'accepting', 'accepted', 'declined'));--> statement-breakpoint
+ALTER TABLE "beta_requests" ADD CONSTRAINT "beta_requests_email_lower_check" CHECK ("beta_requests"."email" = lower("beta_requests"."email"));
