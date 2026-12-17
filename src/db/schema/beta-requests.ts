@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, index, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 
 import { user } from "../../auth/auth-schema.js";
 
@@ -9,7 +9,7 @@ export type BetaRequestStatus = (typeof BETA_REQUEST_STATUSES)[number];
 /**
  * Requests for beta access (Wave 21): sent from the public website, decided by a platform admin. A request is NOT an account:
  * accepting creates the account and mails the initial password straight away (the password is never stored). `accepting` is the
- * short-lived claim while an admin accepts (double click / two admins). Personal data of non-members: removed by the retention rules
+ * short-lived claim while an admin accepts (double click / two admins; `decided_at` holds the claim time until the decision, a claim older than 10 minutes is repaired, see `lib/beta-requests.ts`). Personal data of non-members: removed by the retention rules
  * `beta_requests_open` (pending/declined) and `beta_requests_accepted` (the account itself is the outcome).
  */
 export const betaRequests = pgTable(
@@ -35,6 +35,8 @@ export const betaRequests = pgTable(
     // At most one open request per address.
     uniqueIndex("beta_requests_open_email_uq").on(table.email).where(sql`${table.status} IN ('pending', 'accepting')`),
     index("beta_requests_status_created_idx").on(table.status, table.createdAt),
+    check("beta_requests_status_check", sql`${table.status} IN ('pending', 'accepting', 'accepted', 'declined')`),
+    check("beta_requests_email_lower_check", sql`${table.email} = lower(${table.email})`),
   ],
 );
 
