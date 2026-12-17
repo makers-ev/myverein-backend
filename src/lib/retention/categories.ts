@@ -1,3 +1,4 @@
+import { betaRequests } from "../../db/schema/beta-requests.js";
 import { clubLeads } from "../../db/schema/club-leads.js";
 import { and, eq, inArray, isNotNull, isNull, lt, ne, notExists, sql } from "drizzle-orm";
 
@@ -98,6 +99,32 @@ function auditRows(auth: boolean) {
       if (n < BATCH * 5) break;
     }
     return { scanned: affected, affected };
+  };
+}
+
+// --- beta requests (platform, Wave 21) ------------------------------------------------------------------------------------------
+
+/**
+ * Requests for beta access hold name and address of people who are not (yet) users. Open (`pending`, counted from the request) and
+ * declined ones (from the decision) are deleted after `days`. An accepted request is deleted as a whole after `days` from the
+ * decision: the account is the outcome and keeps living on its own (`user_id` is only a pointer), so nothing is anonymised and the
+ * unique index on open requests is never at stake. Rows in the short-lived `accepting` state are left alone.
+ */
+function betaRequestsOld(kind: "open" | "accepted") {
+  return async (ctx: CategoryContext): Promise<CategoryResult> => {
+    const cutoff = cutoffTime(ctx);
+    const condition =
+      kind === "accepted"
+        ? and(eq(betaRequests.status, "accepted"), lt(sql`coalesce(${betaRequests.decidedAt}, ${betaRequests.createdAt})`, cutoff))
+        : sql`((${betaRequests.status} = 'pending' AND ${betaRequests.createdAt} < ${cutoff}) OR (${betaRequests.status} = 'declined' AND coalesce(${betaRequests.decidedAt}, ${betaRequests.createdAt}) < ${cutoff}))`;
+    if (ctx.dryRun) {
+      const [row] = await db.select({ n: sql<number>`count(*)::int` }).from(betaRequests).where(condition);
+      return { scanned: row?.n ?? 0, affected: 0 };
+    }
+    const rows = await db.select({ id: betaRequests.id }).from(betaRequests).where(condition).limit(BATCH);
+    if (rows.length === 0) return { scanned: 0, affected: 0 };
+    await db.delete(betaRequests).where(inArray(betaRequests.id, rows.map((r) => r.id)));
+    return { scanned: rows.length, affected: rows.length };
   };
 }
 
@@ -330,4 +357,6 @@ export const categoryRunners = {
   event_attendance: eventAttendanceOld,
   event_guests: eventGuestsOld,
   club_leads: clubLeadsOld,
+  beta_requests_open: betaRequestsOld("open"),
+  beta_requests_accepted: betaRequestsOld("accepted"),
 } as const satisfies Record<string, (ctx: CategoryContext) => Promise<CategoryResult>>;

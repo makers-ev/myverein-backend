@@ -42,6 +42,11 @@ export const AUDIT_EVENTS = {
   "ballot.finalize": spec(["clubId", "outcome", "resultHash"]),
   "ballot.open": spec(["anonymous", "clubId", "eligible", "mode", "quorum"]),
   "ballot.update": spec(["changedFields", "clubId"]),
+  // Beta access (Wave 21): ids, status and flags only -- never the address, name or password.
+  "beta_request.account_exists": spec(["requestId", "status"]),
+  "beta_request.accepted": spec(["mailSent", "requestId", "status", "userId"]),
+  "beta_request.credentials_resent": spec(["mailSent", "requestId", "userId"]),
+  "beta_request.declined": spec(["mailSent", "requestId", "status"]),
   "calendar.create": spec(["calendarId", "clubId"]),
   "calendar.default_create": spec(["calendarId", "clubId", "promoted", "source"]),
   "calendar.delete": spec(["clubId"]),

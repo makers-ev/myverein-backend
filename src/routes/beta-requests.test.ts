@@ -1,0 +1,419 @@
+import { randomUUID } from "node:crypto";
+
+import { and, eq, inArray, like } from "drizzle-orm";
+import { Hono } from "hono";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { auth } from "../auth/auth.js";
+import { session, user } from "../auth/auth-schema.js";
+import { closeDatabase, db } from "../db/client.js";
+import { auditLog } from "../db/schema/audit-log.js";
+import { betaRequests } from "../db/schema/beta-requests.js";
+import { ruleOf } from "../lib/retention/rules.js";
+import { adminBetaRequestRoutes } from "./admin-beta-requests.js";
+import { installErrorHandler, requester, signUpAndVerify, type Account } from "./forms-test-support.js";
+import { publicBetaRequestRoutes } from "./public-beta-requests.js";
+
+/**
+ * Beta access (Wave 21): public entrance (uniform 202, limits, validation), platform admin decisions (accept creates a verified
+ * account and mails the initial password directly, decline, resend), audit without personal data, retention.
+ */
+
+const mail = vi.hoisted(() => ({ attempts: [] as Array<{ to: string; subject: string; html: string; text?: string }>, failing: false }));
+vi.mock("../lib/email.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/email.js")>()),
+  sendEmail: async (input: { to: string; subject: string; html: string; text?: string }) => {
+    mail.attempts.push(input);
+    if (mail.failing) throw new Error(`SMTP refused ${input.to}`);
+  },
+}));
+
+const app = new Hono();
+app.route("/public", publicBetaRequestRoutes);
+app.route("/admin/beta-requests", adminBetaRequestRoutes);
+installErrorHandler(app);
+const call = requester(app);
+const suffix = Date.now();
+const domain = `beta-${suffix}.example.com`;
+const addr = (label: string) => `${label}@${domain}`;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- loosely typed response helper
+const json = async (res: Response) => (await res.json()) as any;
+
+/** Public POST from a fresh client address (or a fixed one for the limit tests). */
+const publicPost = (body: unknown, ip: string = randomUUID(), raw?: string) =>
+  app.request("/public/beta-requests", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": ip }, body: raw ?? JSON.stringify(body) });
+
+const passwordOf = (m: { text?: string }): string => /\n\n([A-Za-z0-9]{12})\n\n/.exec(m.text ?? "")![1]!;
+const requestsOf = (email: string) => db.select().from(betaRequests).where(eq(betaRequests.email, email));
+const insertRequest = async (label: string, extra: Partial<typeof betaRequests.$inferInsert> = {}) => {
+  const [row] = await db.insert(betaRequests).values({ name: `Test ${label}`, email: addr(label), ...extra }).returning();
+  return row!;
+};
+
+describe("beta requests (Wave 21)", () => {
+  let admin: Account;
+  let plain: Account;
+  const accountIds: string[] = [];
+
+  beforeAll(async () => {
+    admin = await signUpAndVerify(addr("admin"), "Beta Admin");
+    plain = await signUpAndVerify(addr("plain"), "Beta Plain");
+    accountIds.push(admin.userId, plain.userId);
+    await db.update(user).set({ role: "admin" }).where(eq(user.id, admin.userId));
+  }, 60_000);
+
+  beforeEach(() => {
+    mail.attempts.length = 0;
+    mail.failing = false;
+  });
+
+  afterAll(async () => {
+    await db.delete(betaRequests).where(like(betaRequests.email, `%@${domain}`));
+    await db.delete(auditLog).where(inArray(auditLog.actorUserId, [admin.userId]));
+    const created = await db.select({ id: user.id }).from(user).where(like(user.email, `%@${domain}`));
+    for (const u of created) await db.delete(user).where(eq(user.id, u.id));
+    await closeDatabase();
+  });
+
+  describe("public entrance", () => {
+    it("answers 202 for a new request and stores it trimmed and lower-cased", async () => {
+      const res = await publicPost({ name: "  Erika Muster  ", email: `  ${addr("New").toUpperCase()} `, referral: "  Von einem Freund  " });
+      expect(res.status).toBe(202);
+      expect(await json(res)).toEqual({ data: { status: "received" } });
+      const rows = await requestsOf(addr("new"));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ name: "Erika Muster", referral: "Von einem Freund", status: "pending", userId: null });
+      expect(mail.attempts).toHaveLength(0);
+    });
+
+    it("answers the same 202 for a duplicate open request without a second row", async () => {
+      expect((await publicPost({ name: "A", email: addr("dup") })).status).toBe(202);
+      const again = await publicPost({ name: "B", email: addr("dup") });
+      expect(again.status).toBe(202);
+      expect(await json(again)).toEqual({ data: { status: "received" } });
+      expect(await requestsOf(addr("dup"))).toHaveLength(1);
+    });
+
+    it("answers the same 202 for an existing account and creates nothing", async () => {
+      const res = await publicPost({ name: "Plain", email: addr("plain") });
+      expect(res.status).toBe(202);
+      expect(await json(res)).toEqual({ data: { status: "received" } });
+      expect(await requestsOf(addr("plain"))).toHaveLength(0);
+    });
+
+    it("answers 202 for a filled honeypot (even with invalid data) and creates nothing", async () => {
+      expect((await publicPost({ name: "Bot", email: addr("bot"), honeypot: "http://spam" })).status).toBe(202);
+      expect((await publicPost({ name: "", email: "not-an-address", honeypot: "x" })).status).toBe(202);
+      expect(await requestsOf(addr("bot"))).toHaveLength(0);
+    });
+
+    it("rejects invalid input with 422", async () => {
+      for (const body of [
+        { name: "", email: addr("x") },
+        { name: "   ", email: addr("x") },
+        { name: "N".repeat(101), email: addr("x") },
+        { name: "Ok", email: "not-an-address" },
+        { name: "Ok", email: `${"a".repeat(250)}@x.de` },
+        { name: "Ok", email: addr("x"), referral: "r".repeat(301) },
+        { name: "Bi\u202Edi", email: addr("x") },
+        { name: "Nul\u0000", email: addr("x") },
+        { name: "Ok", email: addr("x"), referral: "Line\u2028sep" },
+        {},
+      ]) {
+        const res = await publicPost(body);
+        expect(res.status, JSON.stringify(body).slice(0, 60)).toBe(422);
+      }
+      expect((await publicPost(undefined, randomUUID(), "{not json")).status).toBe(422);
+      expect(await requestsOf(addr("x"))).toHaveLength(0);
+    });
+
+    it("limits per client (429) and per address (429) without a different answer for known addresses", async () => {
+      const ip = randomUUID();
+      for (let i = 0; i < 5; i += 1) expect((await publicPost({ name: "L", email: addr(`ip-limit-${i}`) }, ip)).status).toBe(202);
+      expect((await publicPost({ name: "L", email: addr("ip-limit-x") }, ip)).status).toBe(429);
+      for (let i = 0; i < 3; i += 1) expect((await publicPost({ name: "L", email: addr("mail-limit") })).status).toBe(202);
+      expect((await publicPost({ name: "L", email: addr("mail-limit") })).status).toBe(429);
+    });
+  });
+
+  describe("admin", () => {
+    it("is for platform admins only", async () => {
+      // adminGuard answers a signed-in non-admin with 401 (legacy contract of the admin dashboard), see the rights matrix.
+      const row = await insertRequest("guarded");
+      for (const [method, path, body] of [
+        ["GET", "/admin/beta-requests"],
+        ["GET", "/admin/beta-requests/count"],
+        ["POST", `/admin/beta-requests/${row.id}/accept`, {}],
+        ["POST", `/admin/beta-requests/${row.id}/decline`, {}],
+        ["POST", `/admin/beta-requests/${row.id}/resend`, {}],
+      ] as const) {
+        expect((await call(plain, path, { method, body })).status, `${method} ${path}`).toBe(401);
+      }
+      expect((await app.request("/admin/beta-requests")).status).toBe(401);
+      expect((await requestsOf(row.email))[0]!.status).toBe("pending");
+      expect(await db.query.user.findFirst({ where: eq(user.email, row.email) })).toBeUndefined();
+    });
+
+    it("lists with filter, counts, paging and order", async () => {
+      await db.delete(betaRequests).where(like(betaRequests.email, `%@${domain}`));
+      const t = (days: number) => new Date(Date.now() - days * 86_400_000);
+      const p1 = await insertRequest("l-p1", { createdAt: t(5) });
+      const p2 = await insertRequest("l-p2", { createdAt: t(3) });
+      const ac = await insertRequest("l-ac", { status: "accepting", createdAt: t(4) });
+      const a1 = await insertRequest("l-a1", { status: "accepted", createdAt: t(9), decidedAt: t(8) });
+      const a2 = await insertRequest("l-a2", { status: "accepted", createdAt: t(7), decidedAt: t(6) });
+      const d1 = await insertRequest("l-d1", { status: "declined", createdAt: t(2), decidedAt: t(1) });
+      const mine = (ids: string[]) => ids.filter((id) => [p1, p2, ac, a1, a2, d1].some((r) => r.id === id));
+
+      const open = await json(await call(admin, "/admin/beta-requests"));
+      // Default filter pending: includes `accepting` (shown as such), oldest first.
+      expect(mine(open.data.map((r: { id: string }) => r.id))).toEqual([p1.id, ac.id, p2.id]);
+      expect(open.data.find((r: { id: string }) => r.id === ac.id).status).toBe("accepting");
+      expect(open.data[0]).toEqual({ id: p1.id, name: "Test l-p1", email: addr("l-p1"), referral: null, status: "pending", createdAt: expect.any(String), decidedAt: null, credentialsSentAt: null, mailError: null, declineMailSent: false, userId: null });
+      expect(open).toMatchObject({ page: 1, pageSize: 20 });
+      expect(open.counts.pending).toBeGreaterThanOrEqual(3);
+      expect(open.counts.accepted).toBeGreaterThanOrEqual(2);
+      expect(open.counts.declined).toBeGreaterThanOrEqual(1);
+      const accepted = await json(await call(admin, "/admin/beta-requests?status=accepted"));
+      expect(mine(accepted.data.map((r: { id: string }) => r.id))).toEqual([a2.id, a1.id]); // newest first
+      expect(accepted.data.every((r: { status: string }) => r.status === "accepted")).toBe(true);
+      const declined = await json(await call(admin, "/admin/beta-requests?status=declined"));
+      expect(mine(declined.data.map((r: { id: string }) => r.id))).toEqual([d1.id]);
+      const all = await json(await call(admin, "/admin/beta-requests?status=all&pageSize=100"));
+      expect(mine(all.data.map((r: { id: string }) => r.id))).toEqual([d1.id, p2.id, ac.id, p1.id, a2.id, a1.id].sort((x, y) => all.data.findIndex((r: { id: string }) => r.id === x) - all.data.findIndex((r: { id: string }) => r.id === y)));
+      expect(all.total).toBe(all.counts.pending + all.counts.accepted + all.counts.declined);
+
+      const page1 = await json(await call(admin, "/admin/beta-requests?status=all&pageSize=2&page=1"));
+      const page2 = await json(await call(admin, "/admin/beta-requests?status=all&pageSize=2&page=2"));
+      expect(page1.data).toHaveLength(2);
+      expect(page2.page).toBe(2);
+      expect(page1.data.map((r: { id: string }) => r.id)).not.toEqual(page2.data.map((r: { id: string }) => r.id));
+      expect((await call(admin, "/admin/beta-requests?status=bogus")).status).toBe(422);
+      expect((await call(admin, "/admin/beta-requests?pageSize=101")).status).toBe(422);
+
+      const count = await json(await call(admin, "/admin/beta-requests/count"));
+      expect(count).toEqual({ data: { pending: open.counts.pending } });
+    });
+
+    it("accepts: verified account, direct mail, login with the mailed password, audit without personal data", async () => {
+      const row = await insertRequest("accept", { name: "Erika <b>Muster</b>" });
+      const res = await call(admin, `/admin/beta-requests/${row.id}/accept`, { method: "POST", body: {} });
+      expect(res.status).toBe(200);
+      const body = await json(res);
+      expect(body.data).toEqual({ status: "accepted", mailSent: true, userId: expect.any(String) });
+      accountIds.push(body.data.userId);
+
+      expect(mail.attempts).toHaveLength(1);
+      const sent = mail.attempts[0]!;
+      expect(sent.to).toBe(addr("accept"));
+      expect(sent.subject).toBe("MyVerein - Beta-User Zugangsdaten");
+      expect(sent.html).toContain("Erika &lt;b&gt;Muster&lt;/b&gt;");
+      expect(sent.html).not.toContain("<b>Muster</b>");
+      const password = passwordOf(sent);
+      expect(sent.html).toContain(password);
+      expect(password).not.toMatch(/[0OolI1]/);
+
+      const account = (await db.query.user.findFirst({ where: eq(user.id, body.data.userId) }))!;
+      expect(account).toMatchObject({ email: addr("accept"), emailVerified: true, role: "user", name: "Erika <b>Muster</b>" });
+      const signIn = await auth.api.signInEmail({ body: { email: addr("accept"), password }, asResponse: true });
+      expect(signIn.status).toBe(200);
+
+      const [stored] = await requestsOf(addr("accept"));
+      expect(stored).toMatchObject({ status: "accepted", userId: account.id, decidedBy: admin.userId, mailError: null });
+      expect(stored!.credentialsSentAt).toBeInstanceOf(Date);
+      expect(stored!.decidedAt).toBeInstanceOf(Date);
+
+      const audit = await db.select().from(auditLog).where(and(eq(auditLog.eventType, "beta_request.accepted"), eq(auditLog.subjectId, row.id)));
+      expect(audit).toHaveLength(1);
+      expect(audit[0]!.actorUserId).toBe(admin.userId);
+      expect(audit[0]!.payload).toEqual({ requestId: row.id, status: "accepted", userId: account.id, mailSent: true });
+      const dump = JSON.stringify(audit);
+      for (const secret of [password, addr("accept"), "Erika", "Muster"]) expect(dump).not.toContain(secret);
+      // Neither is the password in the request row.
+      expect(JSON.stringify(stored)).not.toContain(password);
+    });
+
+    it("answers account_exists with 409, leaves no account behind and puts the request back to pending", async () => {
+      const row = await insertRequest("plain");
+      const res = await call(admin, `/admin/beta-requests/${row.id}/accept`, { method: "POST", body: {} });
+      expect(res.status).toBe(409);
+      const body = await json(res);
+      expect(body.error.code).toBe("CONFLICT");
+      expect(body.error.details).toEqual({ code: "account_exists" });
+      expect(JSON.stringify(body)).not.toContain(addr("plain"));
+      expect(mail.attempts).toHaveLength(0);
+      const [stored] = await db.select().from(betaRequests).where(eq(betaRequests.id, row.id));
+      expect(stored).toMatchObject({ status: "pending", userId: null, decidedBy: null, decidedAt: null });
+      expect((await db.select().from(user).where(eq(user.email, addr("plain"))))).toHaveLength(1);
+      const audit = await db.select().from(auditLog).where(and(eq(auditLog.eventType, "beta_request.account_exists"), eq(auditLog.subjectId, row.id)));
+      expect(audit).toHaveLength(1);
+      expect(JSON.stringify(audit)).not.toContain(addr("plain"));
+      // The admin may decline it instead.
+      expect((await call(admin, `/admin/beta-requests/${row.id}/decline`, { method: "POST", body: { sendMail: false } })).status).toBe(200);
+    });
+
+    it("sends only one mail and one account on a double click / two admins at once", async () => {
+      const row = await insertRequest("parallel");
+      const results = await Promise.all([1, 2, 3].map(() => call(admin, `/admin/beta-requests/${row.id}/accept`, { method: "POST", body: {} })));
+      const statuses = results.map((r) => r.status).sort();
+      expect(statuses).toEqual([200, 409, 409]);
+      const rejected = await json(results.find((r) => r.status === 409)!);
+      expect(rejected.error.details.code).toBe("beta_request_not_pending");
+      expect(mail.attempts).toHaveLength(1);
+      expect(await db.select().from(user).where(eq(user.email, addr("parallel")))).toHaveLength(1);
+      const again = await call(admin, `/admin/beta-requests/${row.id}/accept`, { method: "POST", body: {} });
+      expect(again.status).toBe(409);
+      accountIds.push(...(await db.select({ id: user.id }).from(user).where(eq(user.email, addr("parallel")))).map((u) => u.id));
+    });
+
+    it("keeps the account and marks the mail error when sending fails; resend sets a new password and ends sessions", async () => {
+      const row = await insertRequest("mailfail");
+      mail.failing = true;
+      const res = await call(admin, `/admin/beta-requests/${row.id}/accept`, { method: "POST", body: {} });
+      expect(res.status).toBe(200);
+      const body = await json(res);
+      expect(body.data).toEqual({ status: "accepted", mailSent: false, userId: expect.any(String) });
+      accountIds.push(body.data.userId);
+      expect(JSON.stringify(body)).not.toContain(addr("mailfail"));
+      const [stored] = await db.select().from(betaRequests).where(eq(betaRequests.id, row.id));
+      expect(stored).toMatchObject({ status: "accepted", mailError: "send_failed", credentialsSentAt: null, userId: body.data.userId });
+      const oldPassword = passwordOf(mail.attempts[0]!);
+      // The account exists with the (undelivered) password and holds a session.
+      expect((await auth.api.signInEmail({ body: { email: addr("mailfail"), password: oldPassword }, asResponse: true })).status).toBe(200);
+      expect(await db.select().from(session).where(eq(session.userId, body.data.userId))).not.toHaveLength(0);
+
+      mail.attempts.length = 0;
+      mail.failing = false;
+      const resend = await call(admin, `/admin/beta-requests/${row.id}/resend`, { method: "POST", body: {} });
+      expect(resend.status).toBe(200);
+      expect(await json(resend)).toEqual({ data: { mailSent: true } });
+      expect(mail.attempts).toHaveLength(1);
+      const newPassword = passwordOf(mail.attempts[0]!);
+      expect(newPassword).not.toBe(oldPassword);
+      expect(mail.attempts[0]!.to).toBe(addr("mailfail"));
+      await expect(auth.api.signInEmail({ body: { email: addr("mailfail"), password: oldPassword } })).rejects.toThrow();
+      expect(await db.select().from(session).where(eq(session.userId, body.data.userId))).toHaveLength(0);
+      expect((await auth.api.signInEmail({ body: { email: addr("mailfail"), password: newPassword }, asResponse: true })).status).toBe(200);
+      const [after] = await db.select().from(betaRequests).where(eq(betaRequests.id, row.id));
+      expect(after).toMatchObject({ mailError: null });
+      expect(after!.credentialsSentAt).toBeInstanceOf(Date);
+      const audit = await db.select().from(auditLog).where(and(eq(auditLog.eventType, "beta_request.credentials_resent"), eq(auditLog.subjectId, row.id)));
+      expect(audit).toHaveLength(1);
+      expect(audit[0]!.payload).toEqual({ requestId: row.id, userId: body.data.userId, mailSent: true });
+      expect(JSON.stringify(audit)).not.toContain(newPassword);
+      expect(JSON.stringify(audit)).not.toContain(addr("mailfail"));
+    });
+
+    it("reports a failing resend as mailSent false with the error code", async () => {
+      const row = await insertRequest("resendfail");
+      const accepted = await json(await call(admin, `/admin/beta-requests/${row.id}/accept`, { method: "POST", body: {} }));
+      accountIds.push(accepted.data.userId);
+      mail.failing = true;
+      const res = await call(admin, `/admin/beta-requests/${row.id}/resend`, { method: "POST", body: {} });
+      expect(res.status).toBe(200);
+      expect(await json(res)).toEqual({ data: { mailSent: false } });
+      expect((await db.select().from(betaRequests).where(eq(betaRequests.id, row.id)))[0]!.mailError).toBe("send_failed");
+    });
+
+    it("refuses to resend unless the request is accepted with an account", async () => {
+      const pending = await insertRequest("rs-pending");
+      const noAccount = await insertRequest("rs-noacc", { status: "accepted" });
+      for (const id of [pending.id, noAccount.id]) {
+        const res = await call(admin, `/admin/beta-requests/${id}/resend`, { method: "POST", body: {} });
+        expect(res.status).toBe(409);
+        expect((await json(res)).error.details.code).toBe("beta_request_not_accepted");
+      }
+      expect(mail.attempts).toHaveLength(0);
+    });
+
+    it("declines with and without a mail; only from pending", async () => {
+      const withMail = await insertRequest("dec-mail", { name: "Anna" });
+      const res = await call(admin, `/admin/beta-requests/${withMail.id}/decline`, { method: "POST", body: {} });
+      expect(res.status).toBe(200);
+      expect((await json(res)).data).toEqual({ status: "declined", mailSent: true });
+      expect(mail.attempts).toHaveLength(1);
+      expect(mail.attempts[0]!.to).toBe(addr("dec-mail"));
+      expect(mail.attempts[0]!.html).toContain("Hallo Anna,");
+      const [row] = await db.select().from(betaRequests).where(eq(betaRequests.id, withMail.id));
+      expect(row).toMatchObject({ status: "declined", declineMailSent: true, decidedBy: admin.userId, userId: null });
+      expect(row!.decidedAt).toBeInstanceOf(Date);
+
+      const without = await insertRequest("dec-quiet");
+      mail.attempts.length = 0;
+      const quiet = await call(admin, `/admin/beta-requests/${without.id}/decline`, { method: "POST", body: { sendMail: false } });
+      expect((await json(quiet)).data).toEqual({ status: "declined", mailSent: false });
+      expect(mail.attempts).toHaveLength(0);
+      expect((await db.select().from(betaRequests).where(eq(betaRequests.id, without.id)))[0]).toMatchObject({ status: "declined", declineMailSent: false });
+
+      const again = await call(admin, `/admin/beta-requests/${withMail.id}/decline`, { method: "POST", body: {} });
+      expect(again.status).toBe(409);
+      expect((await json(again)).error.details.code).toBe("beta_request_not_pending");
+      expect((await call(admin, `/admin/beta-requests/${withMail.id}/accept`, { method: "POST", body: {} })).status).toBe(409);
+      expect((await call(admin, `/admin/beta-requests/${without.id}/decline`, { method: "POST", body: { sendMail: "yes" } })).status).toBe(422);
+
+      const audit = await db.select().from(auditLog).where(and(eq(auditLog.eventType, "beta_request.declined"), eq(auditLog.subjectId, withMail.id)));
+      expect(audit[0]!.payload).toEqual({ requestId: withMail.id, status: "declined", mailSent: true });
+      expect(JSON.stringify(audit)).not.toContain("Anna");
+    });
+
+    it("keeps declining when the decline mail fails", async () => {
+      const row = await insertRequest("dec-fail");
+      mail.failing = true;
+      const res = await call(admin, `/admin/beta-requests/${row.id}/decline`, { method: "POST", body: { sendMail: true } });
+      expect(res.status).toBe(200);
+      expect((await json(res)).data).toEqual({ status: "declined", mailSent: false });
+      expect((await db.select().from(betaRequests).where(eq(betaRequests.id, row.id)))[0]).toMatchObject({ status: "declined", declineMailSent: false, mailError: "send_failed" });
+    });
+
+    it("answers 404 for unknown and malformed ids", async () => {
+      for (const id of [randomUUID(), "not-a-uuid", "123"]) {
+        for (const action of ["accept", "decline", "resend"]) {
+          const res = await call(admin, `/admin/beta-requests/${id}/${action}`, { method: "POST", body: {} });
+          expect(res.status, `${action} ${id}`).toBe(404);
+        }
+      }
+    });
+
+    it("allows a new request for an address once the earlier one is decided", async () => {
+      const row = await insertRequest("again");
+      await call(admin, `/admin/beta-requests/${row.id}/decline`, { method: "POST", body: { sendMail: false } });
+      expect((await publicPost({ name: "Again", email: addr("again") })).status).toBe(202);
+      expect(await requestsOf(addr("again"))).toHaveLength(2);
+    });
+  });
+
+  describe("retention", () => {
+    const old = (days: number) => new Date(Date.now() - days * 86_400_000);
+    const ctx = (days: number, dryRun: boolean) => ({ clubId: null, days, now: new Date(), dryRun });
+
+    it("deletes open/declined requests after 90 days and accepted ones after 30 days; counts only in a dry run", async () => {
+      const oldPending = await insertRequest("r-old-pending", { createdAt: old(91) });
+      const newPending = await insertRequest("r-new-pending", { createdAt: old(10) });
+      const oldDeclined = await insertRequest("r-old-declined", { status: "declined", createdAt: old(200), decidedAt: old(91) });
+      const newDeclined = await insertRequest("r-new-declined", { status: "declined", createdAt: old(200), decidedAt: old(5) });
+      const oldAccepted = await insertRequest("r-old-accepted", { status: "accepted", createdAt: old(60), decidedAt: old(31) });
+      const newAccepted = await insertRequest("r-new-accepted", { status: "accepted", createdAt: old(60), decidedAt: old(29) });
+      const accepting = await insertRequest("r-accepting", { status: "accepting", createdAt: old(400) });
+      const exists = async (id: string) => (await db.select().from(betaRequests).where(eq(betaRequests.id, id))).length === 1;
+
+      expect(ruleOf("beta_requests_open")).toMatchObject({ scope: "platform", defaultDays: 90 });
+      expect(ruleOf("beta_requests_accepted")).toMatchObject({ scope: "platform", defaultDays: 30 });
+      const open = ruleOf("beta_requests_open")!;
+      const accepted = ruleOf("beta_requests_accepted")!;
+
+      expect(await open.run(ctx(90, true))).toMatchObject({ affected: 0 });
+      expect((await open.run(ctx(90, true))).scanned).toBeGreaterThanOrEqual(2);
+      expect(await exists(oldPending.id)).toBe(true);
+
+      expect((await open.run(ctx(90, false))).affected).toBeGreaterThanOrEqual(2);
+      expect((await accepted.run(ctx(30, false))).affected).toBeGreaterThanOrEqual(1);
+      expect(await exists(oldPending.id)).toBe(false);
+      expect(await exists(oldDeclined.id)).toBe(false);
+      expect(await exists(oldAccepted.id)).toBe(false);
+      for (const kept of [newPending, newDeclined, newAccepted, accepting]) expect(await exists(kept.id), kept.email).toBe(true);
+      // The account of an accepted request is not touched; an address can be requested again afterwards.
+      expect((await publicPost({ name: "Back", email: addr("r-old-pending") })).status).toBe(202);
+      expect(await requestsOf(addr("r-old-pending"))).toHaveLength(1);
+    });
+  });
+});
