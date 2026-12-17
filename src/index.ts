@@ -52,6 +52,7 @@ import { consentOverviewRoutes, consentPurposeRoutes } from "./routes/consent-pu
 import { clubSettingsRoutes } from "./routes/club-settings.js";
 import { clubStatsRoutes } from "./routes/club-stats.js";
 import { clubOverviewRoutes } from "./routes/club-overview.js";
+import { clubLinkRoutes } from "./routes/club-links.js";
 import { clubSetupRoutes } from "./routes/club-setup.js";
 import { departmentRoutes } from "./routes/departments.js";
 import { calendarFeedRoutes, feedRoutes } from "./routes/calendar-feeds.js";
@@ -145,6 +146,7 @@ app.route("/admin/dpa-acceptances", adminDpaAcceptanceRoutes);
 app.route("/dpa", dpaRoutes);
 app.route("/club-privacy-notices", clubPrivacyNoticeRoutes);
 app.route("/clubs", clubSetupRoutes);
+app.route("/clubs", clubLinkRoutes);
 app.route("/clubs", clubNoticeBySlugRoutes);
 app.route("/clubs", clubOverviewRoutes);
 app.route("/retention-policies", retentionPolicyRoutes);

@@ -11,6 +11,7 @@ export async function demoCounts(clubId: string): Promise<Record<string, number>
     ["members_no_voting_category", sql`SELECT count(*) FROM club_members m JOIN member_categories c ON c.id = m.category_id WHERE m.club_id = ${clubId} AND NOT c.voting_right`],
     ["status_history", sql`SELECT count(*) FROM club_member_status_history h JOIN club_members m ON m.id = h.club_member_id WHERE m.club_id = ${clubId}`],
     ["categories", sql`SELECT count(*) FROM member_categories WHERE club_id = ${clubId}`],
+    ["club_links", sql`SELECT count(*) FROM club_links WHERE club_id = ${clubId}`],
     ["departments", sql`SELECT count(*) FROM departments WHERE club_id = ${clubId}`],
     ["department_assignments", sql`SELECT count(*) FROM club_member_departments a JOIN club_members m ON m.id = a.club_member_id WHERE m.club_id = ${clubId}`],
     ["club_roles", sql`SELECT count(*) FROM club_roles r JOIN member m ON m.id = r.member_id WHERE m.organization_id = ${clubId}`],

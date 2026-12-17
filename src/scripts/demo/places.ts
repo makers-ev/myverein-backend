@@ -1,5 +1,6 @@
 import { db } from "../../db/client.js";
 import { inventoryDamageReports, inventoryItems, inventoryLoans } from "../../db/schema/inventory.js";
+import { clubLinks } from "../../db/schema/club-links.js";
 import { locationLinks } from "../../db/schema/location-links.js";
 import { locationWifiNetworks } from "../../db/schema/location-wifi.js";
 import { locationKeyHistory, locationKeyHolders, locations } from "../../db/schema/locations.js";
@@ -46,6 +47,14 @@ export async function seedLocations(ctx: DemoCtx): Promise<void> {
     { locationId: L.platz!, title: "Webcam Sportplatz", url: "https://example.org/webcam", icon: "camera", visibility: "gast" },
     { locationId: L.tennis!, title: "Platzreservierung online", url: "https://example.org/tennis-buchen", icon: "calendar", visibility: "gast" },
     { locationId: L.heim!, title: "Notdienst Haustechnik", url: "https://example.org/notdienst", icon: "phone", visibility: "vorstand" },
+  ]);
+
+  // Wave 20: club-wide links under Verein > Vereinsinfo, one per visibility level.
+  await db.insert(clubLinks).values([
+    { clubId: ctx.clubId, title: "Vereinscloud", url: "https://example.org/cloud", category: "cloud", visibility: "mitglied", sortOrder: 0, createdBy: board.userId },
+    { clubId: ctx.clubId, title: "Vereinswebsite", url: "https://example.org/", category: "website", visibility: "gast", sortOrder: 1, createdBy: board.userId },
+    { clubId: ctx.clubId, title: "Instagram", url: "https://example.org/instagram", category: "social", visibility: "gast", sortOrder: 2, createdBy: board.userId },
+    { clubId: ctx.clubId, title: "Vorstandschat", url: "https://example.org/vorstandschat", category: "chat", visibility: "vorstand", sortOrder: 3, createdBy: board.userId },
   ]);
 
   const holders: Array<{ loc: string; who: string; label: string; daysAgo: number }> = [
