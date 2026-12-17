@@ -19,11 +19,14 @@ import { calendarVisibility } from "../db/schema/calendar-visibility.js";
 import { events } from "../db/schema/events.js";
 import { CLUB_ROLE_TYPES, clubPermissionsFor } from "../lib/club-permissions.js";
 import { toAppError } from "../lib/errors.js";
+import { adminBetaRequestRoutes } from "./admin-beta-requests.js";
+import { publicBetaRequestRoutes } from "./public-beta-requests.js";
 import { adminClubRegistrationRoutes } from "./admin-club-registrations.js";
 import { adminClubRoutes } from "./admin-clubs.js";
 import { adminUserRoutes } from "./admin-users.js";
 import { clubStatsRoutes } from "./club-stats.js";
 import { clubOverviewRoutes } from "./club-overview.js";
+import { clubLinkRoutes } from "./club-links.js";
 import { clubSetupRoutes } from "./club-setup.js";
 import { clubExitRequestRoutes } from "./club-exit-requests.js";
 import { clubAnnouncementRoutes, clubInboxRoutes } from "./club-announcements.js";
@@ -137,10 +140,12 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/clubs", "clubNoticeBySlugRoutes", clubNoticeBySlugRoutes],
   ["/clubs", "clubOverviewRoutes", clubOverviewRoutes],
   ["/clubs", "clubSetupRoutes", clubSetupRoutes],
+  ["/clubs", "clubLinkRoutes", clubLinkRoutes],
   ["/retention-policies", "retentionPolicyRoutes", retentionPolicyRoutes],
   ["/admin/notifications", "adminNotificationRoutes", adminNotificationRoutes],
   ["/admin/notification-templates", "adminNotificationTemplateRoutes", adminNotificationTemplateRoutes],
   ["/admin/club-registrations", "adminClubRegistrationRoutes", adminClubRegistrationRoutes],
+  ["/admin/beta-requests", "adminBetaRequestRoutes", adminBetaRequestRoutes],
   ["/club-registrations", "clubRegistrationRoutes", clubRegistrationRoutes],
   ["/my-clubs", "myClubRoutes", myClubRoutes],
   ["/club-members", "clubMemberRoutes", clubMemberRoutes],
@@ -168,6 +173,7 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/events.ics", "icsRoutes", icsRoutes],
   ["/public", "publicEventRoutes", publicEventRoutes],
   ["/public", "publicClubRoutes", publicClubRoutes],
+  ["/public", "publicBetaRequestRoutes", publicBetaRequestRoutes],
   ["/time-entries", "timeEntryRoutes", timeEntryRoutes],
   ["/rate-cards", "rateCardRoutes", rateCardRoutes],
   ["/time-report", "timeReportRoutes", timeReportRoutes],
@@ -284,6 +290,7 @@ const SELF_SERVICE: Record<string, string> = {
   "DELETE /guardian/wards/:wardId/absences/:id": "guardian withdraws an absence of a ward (guardianScope + can_report_absence)",
   "POST /club-members/me/erasure-request": "the member's own erasure request (a request with a deadline for the board; nothing is erased by it)",
   "POST /guardian/wards/:wardId/erasure-request": "guardian files an erasure request for a ward (guardianScope: a ward that is not the caller's is 404)",
+  "POST /public/beta-requests": "public beta access request: no session, always the same 202 (no oracle for addresses or accounts), rate limited per client / address, honeypot; creates a request only, never an account",
   "POST /public/clubs/:slug/leads": "public enquiry form: no session, only for live clubs with the form switched on (else 404), rate limited per client / club / address, honeypot; the board is notified",
   "POST /external-access/invites/preview": "external invitation token (session only, the invitee is not a member yet; unknown tokens 404)",
   "POST /external-access/invites/accept": "accepting an own external invitation (session only, bound to the secret token and the verified account e-mail)",
@@ -367,6 +374,8 @@ const GUEST_DENIED_READS: Array<[string, string]> = [
 /** Routes whose body validation runs before the permission check need a valid sample body. Default `{}`. */
 const SOME_ID = "00000000-0000-4000-8000-000000000001";
 const SAMPLE_BODIES: Record<string, unknown> = {
+  "POST /clubs/:clubId/links": { title: "Cloud", url: "https://example.org/cloud" },
+  "PUT /clubs/:clubId/links/order": { ids: ["00000000-0000-4000-8000-000000000001"] },
   "PUT /documents/:id/legal-hold": { active: true },
   "PUT /member-documents/:memberId/:docId/legal-hold": { active: true },
   "POST /member-cards/verify": { token: "mc1.x" },

@@ -14,6 +14,7 @@ import { clubMembers } from "../db/schema/club-members.js";
 import { hasClubPermission } from "../lib/club-permissions.js";
 import { notifyHandover } from "../lib/handover-notify.js";
 import { wifiQrPayload } from "../lib/wifi-qr.js";
+import { externalUrlSchema } from "../lib/safe-external-url.js";
 import { ConflictError, ForbiddenError, isUniqueViolation, NotFoundError, ValidationError } from "../lib/errors.js";
 import { attachUploadedImage, markMediaDeleted, purgeMediaFile, signedMediaUrls } from "../lib/media.js";
 import { clubGuard, type ClubEnv } from "../middleware/club-guard.js";
@@ -618,7 +619,7 @@ locationRoutes.get("/:id/links", async (c) => {
 
 const createLinkSchema = z.object({
   title: z.string().min(1).max(200),
-  url: z.string().url(),
+  url: externalUrlSchema,
   icon: z.string().optional(),
   visibility: visibilityField.optional(),
   visibleToGuests: z.boolean().optional(),
@@ -661,7 +662,7 @@ locationRoutes.post(
 
 const updateLinkSchema = z.object({
   title: z.string().min(1).max(200).optional(),
-  url: z.string().url().optional(),
+  url: externalUrlSchema.optional(),
   icon: z.string().nullable().optional(),
   visibility: visibilityField.optional(),
   visibleToGuests: z.boolean().optional(),

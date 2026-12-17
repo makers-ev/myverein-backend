@@ -379,6 +379,53 @@ describe("locations routes", () => {
       expect(res.status).toBe(422);
     });
 
+    it.each(["javascript:alert(1)", "data:text/html,hi", "http://example.com", "ftp://example.com/x"])("rejects the unsafe link address %s with 422", async (url) => {
+      const res = await app.request(`/locations/${locationId}/links?clubId=${clubAId}`, {
+        method: "POST",
+        headers: { cookie: cookieBoard, "content-type": "application/json" },
+        body: JSON.stringify({ title: "Unsafe", url }),
+      });
+      expect(res.status).toBe(422);
+    });
+
+    it("stores a normalised address (https, mailto, tel)", async () => {
+      const created: Record<string, string> = {};
+      for (const [input, expected] of [
+        ["verein.de/cloud", "https://verein.de/cloud"],
+        ["mailto:vorstand@verein.de", "mailto:vorstand@verein.de"],
+        ["tel:+49 611 123456", "tel:+49611123456"],
+      ] as const) {
+        const res = await app.request(`/locations/${locationId}/links?clubId=${clubAId}`, {
+          method: "POST",
+          headers: { cookie: cookieBoard, "content-type": "application/json" },
+          body: JSON.stringify({ title: `Norm ${input}`, url: input }),
+        });
+        expect(res.status).toBe(201);
+        const body = (await res.json()) as { data: { id: string; url: string } };
+        expect(body.data.url).toBe(expected);
+        created[body.data.id] = input;
+      }
+      for (const id of Object.keys(created)) {
+        await app.request(`/locations/${locationId}/links/${id}?clubId=${clubAId}`, { method: "DELETE", headers: { cookie: cookieBoard } });
+      }
+    });
+
+    it("rejects an unsafe address on PATCH with 422", async () => {
+      const create = await app.request(`/locations/${locationId}/links?clubId=${clubAId}`, {
+        method: "POST",
+        headers: { cookie: cookieBoard, "content-type": "application/json" },
+        body: JSON.stringify({ title: "Patch me", url: "https://example.com/patch" }),
+      });
+      const { data } = (await create.json()) as { data: { id: string } };
+      const res = await app.request(`/locations/${locationId}/links/${data.id}?clubId=${clubAId}`, {
+        method: "PATCH",
+        headers: { cookie: cookieBoard, "content-type": "application/json" },
+        body: JSON.stringify({ url: "javascript:alert(1)" }),
+      });
+      expect(res.status).toBe(422);
+      await app.request(`/locations/${locationId}/links/${data.id}?clubId=${clubAId}`, { method: "DELETE", headers: { cookie: cookieBoard } });
+    });
+
     it("creates a guest-visible and a members-only link", async () => {
       const visibleRes = await app.request(`/locations/${locationId}/links?clubId=${clubAId}`, {
         method: "POST",

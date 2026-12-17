@@ -40,10 +40,15 @@ export function formatFrom(emailFrom: string, displayName?: string | null): stri
   return `"${name}" <${address}>`;
 }
 
+/** True when a mail transport (SMTP or Resend) is configured; without one `sensitive` mails cannot be sent. */
+export const mailTransportConfigured = (): boolean => smtpTransport !== null || resend !== null;
+
 export async function sendEmail({
   to,
   subject,
   html,
+  text,
+  sensitive,
   attachments,
   fromName,
   replyTo,
@@ -52,6 +57,13 @@ export async function sendEmail({
   to: string;
   subject: string;
   html: string;
+  /** Plain-text alternative. */
+  text?: string;
+  /**
+   * The mail carries a secret (e.g. an initial password): without a configured transport it is NOT logged (neither address nor
+   * content) and sending fails instead of pretending to have sent.
+   */
+  sensitive?: boolean;
   attachments?: EmailAttachment[];
   /** Per-club display name; the sender address stays `EMAIL_FROM`. */
   fromName?: string | null;
@@ -65,7 +77,7 @@ export async function sendEmail({
     ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
   };
   if (smtpTransport) {
-    await smtpTransport.sendMail({ from, to, subject, html, attachments, ...extras });
+    await smtpTransport.sendMail({ from, to, subject, html, ...(text ? { text } : {}), attachments, ...extras });
     return;
   }
   if (resend) {
@@ -74,11 +86,13 @@ export async function sendEmail({
       to,
       subject,
       html,
+      ...(text ? { text } : {}),
       ...extras,
       attachments: attachments?.map(({ filename, path, cid }) => ({ filename, path, contentId: cid })),
     });
     return;
   }
+  if (sensitive) throw new Error("mail_not_configured");
   // Dev fallback: neither SMTP nor Resend configured -> log instead of
   // sending, so the template works out of the box with zero external accounts.
   logger.info({ to, subject }, "[email:dev] sending skipped, no SMTP_HOST/RESEND_API_KEY -- logging instead");

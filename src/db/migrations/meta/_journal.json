@@ -470,6 +470,34 @@
       "when": 1796590273554,
       "tag": "0066_club-setup-progress",
       "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1797458155268,
+      "tag": "0067_location-link-scheme-cleanup",
+      "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1797458550630,
+      "tag": "0068_club-links",
+      "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1797524503079,
+      "tag": "0069_beta-requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1797525528524,
+      "tag": "0070_beta-requests-checks",
+      "breakpoints": true
     }
   ]
 }
