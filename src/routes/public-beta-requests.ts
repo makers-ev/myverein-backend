@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 
-import { sql } from "drizzle-orm";
+import { count, eq, gt } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 
@@ -8,6 +8,7 @@ import { user } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { betaRequests } from "../db/schema/beta-requests.js";
 import { isUniqueViolation, ValidationError } from "../lib/errors.js";
+import { logger } from "../lib/logger.js";
 import { publicCaller, publicTrustedLimit } from "../lib/public-profile.js";
 import { DAY_MS, enforceLimit, envInt, HOUR_MS } from "../lib/rate-limits.js";
 import { cleanText } from "../lib/text-policy.js";
@@ -16,12 +17,18 @@ import { cleanText } from "../lib/text-policy.js";
  * Public entrance of the beta access flow (Wave 21), mounted at `/public`. NO session. The answer is ALWAYS the same `202`
  * (new request, duplicate, existing account, filled honeypot): no oracle for addresses or accounts. A duplicate open request or an
  * existing account creates nothing, and nothing is mailed to the given address. Limits: per client
- * (`BETA_REQUEST_IP_LIMIT_PER_HOUR`, 5) and per address and day (`BETA_REQUEST_EMAIL_LIMIT_PER_DAY`, 3) -> 429.
+ * (`BETA_REQUEST_IP_LIMIT_PER_HOUR`, 5) and per address and day (`BETA_REQUEST_EMAIL_LIMIT_PER_DAY`, 3) -> 429. A global daily cap of new requests (`BETA_REQUEST_GLOBAL_LIMIT_PER_DAY`, 200) answers the same 202 and stores nothing.
  */
 export const publicBetaRequestRoutes = new Hono();
 
 const ipLimit = () => envInt("BETA_REQUEST_IP_LIMIT_PER_HOUR", 5);
 const emailLimit = () => envInt("BETA_REQUEST_EMAIL_LIMIT_PER_DAY", 3);
+/** New requests per day over all visitors; beyond it the answer stays the same 202 but nothing is stored. */
+const globalLimit = () => envInt("BETA_REQUEST_GLOBAL_LIMIT_PER_DAY", 200);
+
+/** Salted hash of the address for the per-address limit (the table never holds a raw address), like the client hash of `publicCaller`. */
+const emailSubject = (email: string): string =>
+  createHmac("sha256", process.env.UNSUBSCRIBE_SECRET || process.env.BETTER_AUTH_SECRET || "rate-limit").update(`public-beta-email:${email}`).digest("hex").slice(0, 32);
 
 const bodySchema = z.object({
   name: cleanText(z.string().trim().min(1).max(100)),
@@ -52,9 +59,15 @@ publicBetaRequestRoutes.post("/beta-requests", async (c) => {
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) throw new ValidationError("Invalid request body", { details: parsed.error.issues });
   const body = parsed.data;
-  await enforceLimit({ bucket: "public_beta.email", subject: createHash("sha256").update(body.email).digest("hex").slice(0, 32), windowMs: DAY_MS, max: emailLimit() });
-  const [existing] = await db.select({ id: user.id }).from(user).where(sql`lower(${user.email}) = ${body.email}`).limit(1);
+  await enforceLimit({ bucket: "public_beta.email", subject: emailSubject(body.email), windowMs: DAY_MS, max: emailLimit() });
+  const [existing] = await db.select({ id: user.id }).from(user).where(eq(user.email, body.email)).limit(1);
   if (!existing) {
+    const [today] = await db.select({ n: count() }).from(betaRequests).where(gt(betaRequests.createdAt, new Date(Date.now() - DAY_MS)));
+    if ((today?.n ?? 0) >= globalLimit()) {
+      // Flood protection: same answer, nothing stored. Counts only, no personal data.
+      logger.warn({ limit: globalLimit(), last24h: today?.n }, "[beta-request] daily intake limit reached, request dropped");
+      return c.json({ data: { status: "received" } }, 202);
+    }
     try {
       await db.insert(betaRequests).values({ name: body.name, email: body.email, referral: body.referral || null });
     } catch (err) {

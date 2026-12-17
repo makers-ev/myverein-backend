@@ -40,6 +40,9 @@ export function formatFrom(emailFrom: string, displayName?: string | null): stri
   return `"${name}" <${address}>`;
 }
 
+/** True when a mail transport (SMTP or Resend) is configured; without one `sensitive` mails cannot be sent. */
+export const mailTransportConfigured = (): boolean => smtpTransport !== null || resend !== null;
+
 export async function sendEmail({
   to,
   subject,

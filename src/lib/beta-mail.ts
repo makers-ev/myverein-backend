@@ -10,6 +10,9 @@ import { escapeHtml, SITE_URL } from "./emailTemplate.js";
 export const CREDENTIALS_SUBJECT = "MyVerein - Beta-User Zugangsdaten";
 export const DECLINE_SUBJECT = "MyVerein - Deine Beta-Anfrage";
 
+/** Added to every beta mail: somebody else may have used the address in the public form. */
+const NOT_REQUESTED = "Falls du keinen Zugang angefragt hast, antworte einfach auf diese Mail oder ignoriere sie.";
+
 export interface BetaMail {
   subject: string;
   html: string;
@@ -85,7 +88,8 @@ export function buildCredentialsMail(input: { name: string; password: string }):
   const name = escapeHtml(plainName(input.name));
   const password = escapeHtml(input.password);
   const content = `                <p style="margin:0 0 16px; font-size:16px; font-weight:600; color:#1a1a2e;">Hallo ${name},</p>
-                <p style="margin:0 0 24px; font-size:15px; line-height:1.6; color:#1a1a2e;">vielen Dank für deine Anfrage als Betatester! Hier ist dein Initialpasswort:<br /><br /><span style="display:inline-block; font-family:'Courier New',Courier,monospace; font-size:18px; font-weight:700; letter-spacing:1px; color:#1a1a2e; background-color:#f4f6fa; border:1px solid #c9d3e3; border-radius:8px; padding:10px 16px;">${password}</span><br /><br />Sobald du dich eingeloggt hast, ändere bitte dein Passwort.<br /><br />Beste Grüße<br />Luca</p>`;
+                <p style="margin:0 0 24px; font-size:15px; line-height:1.6; color:#1a1a2e;">vielen Dank für deine Anfrage als Betatester! Hier ist dein Initialpasswort:<br /><br /><span style="display:inline-block; font-family:'Courier New',Courier,monospace; font-size:18px; font-weight:700; letter-spacing:1px; color:#1a1a2e; background-color:#f4f6fa; border:1px solid #c9d3e3; border-radius:8px; padding:10px 16px;">${password}</span><br /><br />Sobald du dich eingeloggt hast, ändere bitte dein Passwort.<br /><br />Beste Grüße<br />Luca</p>
+                <p style="margin:24px 0 0; font-size:13px; line-height:1.5; color:#757575;">${NOT_REQUESTED}</p>`;
   const text = `Hallo ${plainName(input.name)},
 
 vielen Dank für deine Anfrage als Betatester! Hier ist dein Initialpasswort:
@@ -97,7 +101,9 @@ Sobald du dich eingeloggt hast, ändere bitte dein Passwort.
 Web-Login: ${SITE_URL}/login-signup
 
 Beste Grüße
-Luca`;
+Luca
+
+${NOT_REQUESTED}`;
   return { subject: CREDENTIALS_SUBJECT, html: shell(content, loginButton()), text };
 }
 
@@ -105,7 +111,8 @@ Luca`;
 export function buildDeclineMail(input: { name: string }): BetaMail {
   const name = escapeHtml(plainName(input.name));
   const content = `                <p style="margin:0 0 16px; font-size:16px; font-weight:600; color:#1a1a2e;">Hallo ${name},</p>
-                <p style="margin:0 0 24px; font-size:15px; line-height:1.6; color:#1a1a2e;">vielen Dank für dein Interesse an MyVerein und deine Anfrage als Betatester. Leider können wir dir im Moment keinen Beta-Zugang einrichten.<br /><br />Wir wünschen dir alles Gute.<br /><br />Beste Grüße<br />Luca</p>`;
+                <p style="margin:0 0 24px; font-size:15px; line-height:1.6; color:#1a1a2e;">vielen Dank für dein Interesse an MyVerein und deine Anfrage als Betatester. Leider können wir dir im Moment keinen Beta-Zugang einrichten.<br /><br />Wir wünschen dir alles Gute.<br /><br />Beste Grüße<br />Luca</p>
+                <p style="margin:24px 0 0; font-size:13px; line-height:1.5; color:#757575;">${NOT_REQUESTED}</p>`;
   const text = `Hallo ${plainName(input.name)},
 
 vielen Dank für dein Interesse an MyVerein und deine Anfrage als Betatester. Leider können wir dir im Moment keinen Beta-Zugang einrichten.
@@ -113,6 +120,8 @@ vielen Dank für dein Interesse an MyVerein und deine Anfrage als Betatester. Le
 Wir wünschen dir alles Gute.
 
 Beste Grüße
-Luca`;
+Luca
+
+${NOT_REQUESTED}`;
   return { subject: DECLINE_SUBJECT, html: shell(content, ""), text };
 }

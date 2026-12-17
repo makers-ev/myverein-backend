@@ -1151,7 +1151,7 @@ Tests: `src/lib/scheduled-jobs.test.ts` (registration and intervals, switch off/
 | `registration_proofs_stale` | platform | 30 (7-365) from the last change | as above, for `draft` / `needs_info` applications |
 | `audit_log_auth` | platform | 180 (30-3650) | `session.create` entries |
 | `audit_log` | platform | 730 (180-3650) | all other audit entries |
-| `beta_requests_open` (Wave 21) | platform | 90 (30-365) from the request (`pending`) resp. the decision (`declined`) | the beta request row (name, address, referral) is deleted; `accepting` rows are left alone |
+| `beta_requests_open` (Wave 21) | platform | 90 (30-365) from the request (`pending`, stale `accepting`) resp. the decision (`declined`) | the beta request row (name, address, referral) is deleted; the DELETE repeats the status/age condition, so a request decided meanwhile stays |
 | `beta_requests_accepted` (Wave 21) | platform | 30 (7-365) from the acceptance | the beta request row is deleted as a whole (name and address go with it, so the partial unique index is never at stake); the account is the outcome and lives on independently (`user_id` was only a pointer) |
 | `applications_rejected` | club | 180 (30-1095) from the decision | answers, decision notes and list copies of rejected / withdrawn applications of adults (children: the shorter `FORM_REJECTED_FILE_TTL_DAYS` schedule of `form_cleanup_sweep` stays) |
 | `interested_without_join` | club | 365 (90-1095) from the last change | members with status `interessent`, no account, no open application: erased through the erasure process |
@@ -1374,6 +1374,7 @@ Committed in `src/db/migrations/`, applied in order by `npm run db:migrate:runti
 | `0067_location-link-scheme-cleanup` | Wave 20 B0, data only: deletes `location_links` whose address has a script scheme (`javascript:`, `data:`, `vbscript:`, after removing whitespace/control characters) sets every other address that is not `http(s)://`, `mailto:` or `tel:` to `visibility = 'vorstand'`, and does the same for `mailto:` links carrying `cc`/`bcc`/`to` |
 | `0068_club-links` | Wave 20, additive: table `club_links` (`club_id` FK `organization` `ON DELETE CASCADE`, `title`, `url`, `category`, `visibility` default `mitglied`, `sort_order`, `created_by` (plain id, no FK), timestamps), index `(club_id, sort_order)` |
 | `0069_beta-requests` | Wave 21, additive: table `beta_requests` (`id`, `name`, `email` lower case, `referral`, `status` `pending` \| `accepting` \| `accepted` \| `declined`, `user_id` FK `user` `ON DELETE SET NULL`, `created_at`, `decided_at`, `decided_by` (plain id, no FK), `credentials_sent_at`, `mail_error` (short code only), `decline_mail_sent`), partial unique index `(email) WHERE status IN ('pending','accepting')` (one open request per address), index `(status, created_at)` |
+| `0070_beta-requests-checks` | Wave 21 review, additive: CHECK `status IN ('pending','accepting','accepted','declined')` and CHECK `email = lower(email)` on `beta_requests` |
 
 #### Verifying the Wave 7 migrations (B12)
 
@@ -1486,13 +1487,15 @@ Beta users are onboarded without manual work: the website posts the request, a p
 
 - **Table `beta_requests`** (migration `0069_beta-requests`): see the migration list. A request is **not** an account; `accepting` is the short claim while an admin accepts (double click / two admins). Statuses: `pending` -> `accepting` -> `accepted`, `pending` -> `declined`.
 - **Password:** `generateBetaPassword()`, 12 characters of `A-Z a-z 0-9` without `0 O o 1 l I` (56 characters), at least one upper-case letter, one lower-case letter and one digit, from `crypto.randomInt` with an unbiased Fisher-Yates shuffle. It lives in memory only: **never stored, logged, audited or returned**. There is no forced password change on first login (follow-up).
-- **Mail:** `sendEmail` is called **directly** (`sensitive: true`: without a configured mail transport it throws `mail_not_configured` instead of logging the content; no notification queue, nothing rendered is stored). Subject `MyVerein - Beta-User Zugangsdaten`, HTML (design of the former vault template, name HTML-escaped) plus a plain-text part, button "Web-Login" -> `<first WEB_ORIGIN>/login-signup`. Decline mail: friendly, no reasons, no promises. Errors are stored as short codes (`send_failed`, `mail_not_configured`) in `mail_error`, never the transport message (it may contain the address).
+- **Mail:** before creating anything `accept` and `resend` check `mailTransportConfigured()` (`503`). `sendEmail` is called **directly** (`sensitive: true`: without a configured mail transport it throws `mail_not_configured` instead of logging the content; no notification queue, nothing rendered is stored). Subject `MyVerein - Beta-User Zugangsdaten`, HTML (design of the former vault template, name HTML-escaped) plus a plain-text part, button "Web-Login" -> `<first WEB_ORIGIN>/login-signup`. Decline mail: friendly, no reasons, no promises. Errors are stored as short codes (`send_failed`, `mail_not_configured`) in `mail_error`, never the transport message (it may contain the address).
 - **Existing account:** accepting never overwrites or duplicates an account; `409 details.code account_exists`, the request returns to `pending` and the admin decides (decline). The public entrance answers the same `202` in that case (no account enumeration).
 - **No hard limit** on accepted beta users (the admin dashboard shows the counter `counts.accepted`).
 - **Audit** (ids, status and flags only, never address, name or password): `beta_request.accepted`, `beta_request.declined`, `beta_request.credentials_resent`, `beta_request.account_exists`.
 - **Retention:** rules `beta_requests_open` (90 days) and `beta_requests_accepted` (30 days after acceptance, the row is deleted as a whole), see [Retention rules](#retention-rules-wave-10-b9). Like every category they only count while `RETENTION_DRY_RUN` is on.
-- Known limit: a process crash between claiming and finishing an acceptance leaves the row in `accepting` (shown as open, counts as pending, but cannot be accepted again); resolve it in the database.
-- Tests: `src/routes/beta-requests.test.ts` (public entrance, rights, list, accept incl. sign-in with the mailed password, parallel accept, mail failure + resend, decline, retention), `src/lib/beta-password.test.ts`, `src/lib/beta-mail.test.ts`, rights matrix.
+- **Stale claims:** the claim time is `decided_at`. A claim older than 10 minutes (crash) is repaired on the next list/accept: with an account the request becomes `accepted` with `mail_error = unknown` ("send again" works), without one it goes back to `pending`. If the last status update fails after the account exists, the row ends up in exactly that state.
+- **Half-created accounts:** Better Auth writes the user row before the credential (not transactional). `accept` passes `emailVerified: true` in `createUser`, and on a failure removes an account that did not exist before the claim and has no credential; foreign complete accounts are never touched.
+- **Public intake caps:** besides the per-client and per-address limits (the address is hashed with an HMAC, not a bare SHA-256) a global cap of new requests per 24 h (`BETA_REQUEST_GLOBAL_LIMIT_PER_DAY`, 200) answers the same `202` but stores nothing (log line with counts only). Double opt-in on the address is **not** built (open, PO decision); both mails therefore say "Falls du keinen Zugang angefragt hast, antworte einfach auf diese Mail oder ignoriere sie."
+- Tests: `src/lib/email-sensitive.test.ts`, `src/routes/beta-requests.test.ts` (public entrance, rights, list, accept incl. sign-in with the mailed password, parallel accept, mail failure + resend, decline, retention), `src/lib/beta-password.test.ts`, `src/lib/beta-mail.test.ts`, rights matrix.
 
 ## Documents and PDF (Wave 13)
 
@@ -1843,6 +1846,7 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `absence_withdrawn` | 409 | `lib/absences.ts` |
 | `account_exists` | 409 | `lib/beta-requests.ts` |
 | `account_has_open_items` | see route | `lib/member-invites.ts` |
+| `account_orphaned` | 500 | `lib/beta-requests.ts` |
 | `acknowledgements` | 409 | `routes/documents.ts` |
 | `agenda_item_announced` | 409 | `routes/meeting-assembly.ts` |
 | `agenda_item_not_announced` | 422 | `lib/ballots.ts` |
@@ -1876,8 +1880,10 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `ballot_not_ended` | 409 | `routes/ballots.ts` |
 | `ballot_not_open` | 409 | `lib/ballots.ts` |
 | `ballot_not_started` | 409 | `lib/ballots.ts` |
+| `beta_request_account_active` | 409 | `lib/beta-requests.ts` |
 | `beta_request_not_accepted` | 409 | `lib/beta-requests.ts` |
 | `beta_request_not_pending` | 409 | `lib/beta-requests.ts` |
+| `beta_request_resend_cooldown` | 409 | `lib/beta-requests.ts` |
 | `board_protected` | 403 | `lib/member-invites.ts`, `lib/member-protection.ts` |
 | `candidate_elected` | 409 | `lib/elections.ts` |
 | `candidate_in_round` | 409 | `lib/elections.ts` |
@@ -1991,6 +1997,7 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `logo_dimensions` | 422 | `routes/club-branding.ts` |
 | `logo_type` | 422 | `routes/club-branding.ts` |
 | `low_contrast` | 422 | `routes/club-branding.ts` |
+| `mail_not_configured` | 503 | `lib/beta-requests.ts` |
 | `mandatory_not_switchable` | 422 | `routes/notification-preferences.ts` |
 | `meeting_closed` | 409 | `lib/ballots.ts`, `routes/meeting-assembly.ts` |
 | `meeting_not_planned` | 422 | `lib/assembly-invitation.ts` |
@@ -2598,9 +2605,9 @@ End users create clubs themselves, but a club only exists after a platform admin
 |---|---|---|
 | `/admin/beta-requests` | GET | `?status=pending\|accepted\|declined\|all` (default `pending`; `pending` includes `accepting`, which is returned as `status: "accepting"`), `&page&pageSize` (default 20, max 100) -> `{ data: BetaRequest[], page, pageSize, total, counts: { pending, accepted, declined } }` with `BetaRequest = { id, name, email, referral, status, createdAt, decidedAt, credentialsSentAt, mailError, declineMailSent, userId }`. Open requests oldest first, otherwise newest first |
 | `/admin/beta-requests/count` | GET | `{ data: { pending } }` (badge; `accepting` counts as pending) |
-| `/admin/beta-requests/:id/accept` | POST | Claims the request atomically (`pending` -> `accepting`), refuses an address that already has an account (`409`, `error.code` `CONFLICT`, `error.details.code` `account_exists`; request goes back to `pending`, the admin decides), creates the account via `auth.api.createUser` (role `user`) and sets `emailVerified = true`, mails the generated initial password **directly** with `sendEmail` and sets `accepted`. `200 { data: { status: "accepted", mailSent, userId } }`; a failed mail leaves the account and the request `accepted` with `mail_error = send_failed` (`mailSent: false`, use `resend`). Not `pending` (also double click / second admin) -> `409 details.code beta_request_not_pending`; unknown or malformed id -> `404`; account creation fails -> request back to `pending`, `500`, nothing left over |
+| `/admin/beta-requests/:id/accept` | POST | Claims the request atomically (`pending` -> `accepting`), refuses an address that already has an account (`409`, `error.code` `CONFLICT`, `error.details.code` `account_exists`; request goes back to `pending`, the admin decides), creates the account via `auth.api.createUser` (role `user`) and sets `emailVerified = true`, mails the generated initial password **directly** with `sendEmail` and sets `accepted`. `200 { data: { status: "accepted", mailSent, userId } }`; a failed mail leaves the account and the request `accepted` with `mail_error = send_failed` (`mailSent: false`, use `resend`). Not `pending` (also double click / second admin) -> `409 details.code beta_request_not_pending`; unknown or malformed id -> `404`; no mail transport configured -> `503 details.code mail_not_configured` before anything is created; account creation fails -> half-created account removed, request back to `pending`, `500`; if that removal fails too: `500 details.code account_orphaned` (remnant logged with its id, request back to `pending`, the next accept then answers `account_exists`) |
 | `/admin/beta-requests/:id/decline` | POST | Body `{ sendMail?: boolean }` (default `true`); only from `pending` (else `409 beta_request_not_pending`). `200 { data: { status: "declined", mailSent } }`; a failed decline mail does not undo the decision (`mail_error`) |
-| `/admin/beta-requests/:id/resend` | POST | Only for `accepted` requests with an account (else `409 details.code beta_request_not_accepted`): sets a NEW password (the old one stops working), ends every session of the account, mails the credentials. `200 { data: { mailSent } }`; a failed mail sets `mail_error` |
+| `/admin/beta-requests/:id/resend` | POST | Only for `accepted` requests with an account (else `409 details.code beta_request_not_accepted`). Order: no mail transport -> `503 mail_not_configured` (nothing changed); 60 s cooldown since `credentials_sent_at` -> `409 beta_request_resend_cooldown` (`details.retryAfterSeconds`); the person signed in since the last credentials mail -> `409 beta_request_account_active` (use "Passwort vergessen"); then the send slot is claimed with a compare-and-set on `credentials_sent_at` (parallel clicks: one wins, the others get the cooldown error), the NEW password is mailed and **only after the mail went out** set on the account and every session ended. `200 { data: { mailSent } }`; a failed mail changes nothing (old password stays valid, `mail_error` set) |
 
 
 All three decisions only work from `pending`; any other status (or a lost race between two admins) is `409`. A non-admin session on `/admin/club-registrations/*` is rejected by `adminGuard` with `401`, same as every other `/admin` route.
@@ -2926,6 +2933,7 @@ All variables live in `.env.example`. Wave 10 B1/B2 (privacy foundation, audit l
 | `PUBLIC_CLUB_IP_LIMIT_PER_HOUR` / `PUBLIC_CLUB_INVALID_LIMIT_PER_HOUR` / `PUBLIC_CLUB_SEARCH_LIMIT_PER_HOUR` / `PUBLIC_CLUB_TRUSTED_LIMIT_PER_HOUR` / `PUBLIC_CLUB_TRUSTED_INVALID_LIMIT_PER_HOUR` | no | DB-backed hourly limits of the public club routes (`/public/clubs*`): all requests per client (default `300`), failed slug lookups per client (default `30`), club searches per client (default `60`), requests and failed lookups of the trusted website server without a forwarded visitor address (defaults `20000` / `600`) |
 | `PUBLIC_API_TRUSTED_TOKEN` | no | Shared secret (at least 16 characters) the website server sends as `X-Public-Api-Token` on server-side calls to `/public/clubs*`; it may then forward the visitor address in `X-Public-Client-Ip`. Unset: no caller is trusted. Never expose it to browsers |
 | `PUBLIC_LEAD_IP_LIMIT_PER_HOUR` / `PUBLIC_LEAD_CLUB_LIMIT_PER_DAY` | no | DB-backed limits of the public enquiry form `POST /public/clubs/:slug/leads`: per client and hour (default `5`), per club and day (default `50`); per address and club the limit is fixed at 3 per day |
+| `BETA_REQUEST_GLOBAL_LIMIT_PER_DAY` | no | Global cap of NEW beta requests per 24 h (default `200`); beyond it `POST /public/beta-requests` still answers `202` but stores nothing |
 | `BETA_REQUEST_IP_LIMIT_PER_HOUR` / `BETA_REQUEST_EMAIL_LIMIT_PER_DAY` | no | DB-backed limits of the public beta access request `POST /public/beta-requests`: per client and hour (default `5`; the trusted website server uses `PUBLIC_CLUB_TRUSTED_LIMIT_PER_HOUR` like the other public forms) and per address and day (default `3`); exceeding answers `429` |
 | `PUBLIC_CLUB_SITEMAP_LIMIT_PER_HOUR` | no | Requests to the public club sitemap per client and hour (default `120`; the trusted website server uses its shared bucket) |
 | `PORT` | no | Port the Hono server listens on (default `3000`) |

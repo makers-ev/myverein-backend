@@ -1,13 +1,13 @@
-import { and, count, desc, asc, eq, inArray, sql } from "drizzle-orm";
+import { and, count, desc, asc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 
 import { auth } from "../auth/auth.js";
-import { user } from "../auth/auth-schema.js";
+import { account, session, user } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { betaRequests, type BetaRequestRow } from "../db/schema/beta-requests.js";
 import { generateBetaPassword } from "./beta-password.js";
 import { buildCredentialsMail, buildDeclineMail, type BetaMail } from "./beta-mail.js";
-import { sendEmail } from "./email.js";
-import { ConflictError, InternalError, NotFoundError } from "./errors.js";
+import { mailTransportConfigured, sendEmail } from "./email.js";
+import { ConflictError, InternalError, NotFoundError, ServiceUnavailableError } from "./errors.js";
 import { writeAudit } from "./audit.js";
 import { logger } from "./logger.js";
 import { isUuid } from "./club-registrations.js";
@@ -17,6 +17,11 @@ import { isUuid } from "./club-registrations.js";
  * (`sendEmail`, not the notification queue: nothing rendered is stored). The password and the address are never logged, audited
  * or returned; failures are reported as short codes only.
  */
+
+/** A claim (`accepting`) older than this is a crashed attempt and is repaired. */
+export const STALE_CLAIM_MS = 10 * 60_000;
+/** Minimum gap between two credential mails of one request. */
+export const RESEND_COOLDOWN_MS = 60_000;
 
 export const OPEN_STATUSES = ["pending", "accepting"] as const;
 export type BetaListStatus = "pending" | "accepted" | "declined" | "all";
@@ -44,6 +49,7 @@ export function betaRequestId(raw: string): string {
 }
 
 export async function listBetaRequests(input: { status: BetaListStatus; page: number; pageSize: number }) {
+  await repairStaleClaims();
   const where = input.status === "pending" ? inArray(betaRequests.status, [...OPEN_STATUSES]) : input.status === "all" ? undefined : eq(betaRequests.status, input.status);
   const [total] = await db.select({ n: count() }).from(betaRequests).where(where);
   const rows = await db
@@ -88,10 +94,12 @@ async function findRequest(id: string): Promise<BetaRequestRow> {
 
 const notPending = () => new ConflictError("The request is not open", { details: { code: "beta_request_not_pending" } });
 const notAccepted = () => new ConflictError("The request has no accepted account", { details: { code: "beta_request_not_accepted" } });
+const mailNotConfigured = () => new ServiceUnavailableError("Mail sending is not configured", { details: { code: "mail_not_configured" } });
+const accountExistsError = () => new ConflictError("An account with this address already exists", { details: { code: "account_exists" } });
 
-const accountExists = async (email: string): Promise<boolean> => {
-  const [row] = await db.select({ id: user.id }).from(user).where(sql`lower(${user.email}) = ${email}`).limit(1);
-  return !!row;
+const accountIdOf = async (email: string): Promise<string | null> => {
+  const [row] = await db.select({ id: user.id }).from(user).where(eq(user.email, email)).limit(1);
+  return row?.id ?? null;
 };
 
 /** Puts a claimed request back to `pending` (no remains of a failed attempt). */
@@ -99,44 +107,81 @@ async function release(id: string): Promise<void> {
   await db.update(betaRequests).set({ status: "pending", decidedAt: null, decidedBy: null }).where(and(eq(betaRequests.id, id), eq(betaRequests.status, "accepting")));
 }
 
+/**
+ * Repairs claims left behind by a crash (`accepting`, claim time = `decided_at` older than `STALE_CLAIM_MS`): with an account
+ * the request becomes `accepted` with `mail_error = unknown` (nobody knows whether the mail went out; "send again" fixes it),
+ * without one it goes back to `pending`.
+ */
+export async function repairStaleClaims(now: Date = new Date()): Promise<void> {
+  const cutoff = new Date(now.getTime() - STALE_CLAIM_MS);
+  const stale = and(eq(betaRequests.status, "accepting"), lt(betaRequests.decidedAt, cutoff));
+  await db.update(betaRequests).set({ status: "accepted", mailError: "unknown", credentialsSentAt: null }).where(and(stale, sql`EXISTS (SELECT 1 FROM "user" u WHERE u.id = ${betaRequests.userId})`));
+  await db.update(betaRequests).set({ status: "pending", decidedAt: null, decidedBy: null, userId: null }).where(stale);
+}
+
 export async function acceptBetaRequest(rawId: string, adminId: string): Promise<{ status: "accepted"; mailSent: boolean; userId: string }> {
   const id = betaRequestId(rawId);
-  // 1. Atomic claim: a double click or a second admin gets 409.
-  const [claimed] = await db.update(betaRequests).set({ status: "accepting", decidedBy: adminId }).where(and(eq(betaRequests.id, id), eq(betaRequests.status, "pending"))).returning();
+  // The initial password only goes out by mail: without a transport nothing is created.
+  if (!mailTransportConfigured()) throw mailNotConfigured();
+  await repairStaleClaims();
+  // 1. Atomic claim (`decided_at` = claim time): a double click or a second admin gets 409.
+  const [claimed] = await db.update(betaRequests).set({ status: "accepting", decidedBy: adminId, decidedAt: new Date() }).where(and(eq(betaRequests.id, id), eq(betaRequests.status, "pending"))).returning();
   if (!claimed) {
     await findRequest(id); // 404 for an unknown id
     throw notPending();
   }
   // 2. An existing account is never overwritten: the admin decides.
-  if (await accountExists(claimed.email)) {
+  if (await accountIdOf(claimed.email)) {
     await release(id);
     await writeAudit(db, { eventType: "beta_request.account_exists", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, status: "pending" } });
-    throw new ConflictError("An account with this address already exists", { details: { code: "account_exists" } });
+    throw accountExistsError();
   }
-  // 3. Account (verified) with a fresh password.
+  // 3. Account (verified from the start) with a fresh password.
   const password = generateBetaPassword();
   let userId: string | null = null;
   try {
-    const created = await auth.api.createUser({ body: { email: claimed.email, password, name: claimed.name, role: "user" } });
+    // `emailVerified` goes in with the creation: `requireEmailVerification` would lock out an unverified account.
+    const created = await auth.api.createUser({ body: { email: claimed.email, password, name: claimed.name, role: "user", data: { emailVerified: true } } });
     userId = created.user.id;
-    // `createUser` leaves `emailVerified` false, which `requireEmailVerification` would turn into a locked-out account.
-    await db.update(user).set({ emailVerified: true }).where(eq(user.id, userId));
     await db.update(betaRequests).set({ userId }).where(eq(betaRequests.id, id));
   } catch (err) {
-    if (userId) await (await auth.$context).internalAdapter.deleteUser(userId).catch(() => undefined);
+    // Better Auth writes the user row first and the credential second (not transactional): a failure in between leaves a
+    // credential-less account behind. It did not exist before the claim (checked above), so it is ours to remove.
+    const adapter = (await auth.$context).internalAdapter;
+    const found = userId ?? (await accountIdOf(claimed.email).catch(() => null));
+    let orphaned = false;
+    let foreign = false;
+    if (found) {
+      const [credential] = await db.select({ id: account.id }).from(account).where(eq(account.userId, found)).limit(1);
+      if (credential && !userId) foreign = true; // somebody else created a complete account in the meantime: never touch it
+      else {
+        try {
+          await adapter.deleteUser(found);
+        } catch (delErr) {
+          orphaned = true;
+          logger.error({ requestId: id, orphanUserId: found, errName: (delErr as Error)?.name }, "[beta-request] could not remove the half-created account");
+        }
+      }
+    }
     await release(id);
-    // Lost a race against another account creation with this address.
-    if (await accountExists(claimed.email)) throw new ConflictError("An account with this address already exists", { details: { code: "account_exists" } });
+    if (foreign) throw accountExistsError();
+    if (orphaned) throw new InternalError("The account could not be created and a remnant stays", { details: { code: "account_orphaned" } });
     logger.error({ requestId: id, errName: (err as Error)?.name }, "[beta-request] could not create the account");
     throw new InternalError("The account could not be created");
   }
   // 4. Mail directly; the password stays in memory.
   const sent = await deliver(id, claimed.email, buildCredentialsMail({ name: claimed.name, password }), true);
   const now = new Date();
-  await db
-    .update(betaRequests)
-    .set({ status: "accepted", decidedAt: now, decidedBy: adminId, credentialsSentAt: sent.sent ? now : null, mailError: sent.sent ? null : sent.code })
-    .where(eq(betaRequests.id, id));
+  try {
+    await db
+      .update(betaRequests)
+      .set({ status: "accepted", decidedAt: now, decidedBy: adminId, credentialsSentAt: sent.sent ? now : null, mailError: sent.sent ? null : sent.code })
+      .where(eq(betaRequests.id, id));
+  } catch (err) {
+    // The row stays `accepting` with its account: the stale-claim repair turns it into `accepted` (mail_error unknown).
+    logger.error({ requestId: id, errName: (err as Error)?.name }, "[beta-request] could not record the acceptance");
+    throw err;
+  }
   await writeAudit(db, { eventType: "beta_request.accepted", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, status: "accepted", userId, mailSent: sent.sent } });
   return { status: "accepted", mailSent: sent.sent, userId };
 }
@@ -158,26 +203,53 @@ export async function declineBetaRequest(rawId: string, adminId: string, sendMai
   return { status: "declined", mailSent };
 }
 
-/** New password for an accepted request: the old one stops working, every session of the account ends, the new one is mailed. */
+/**
+ * New password for an accepted request. Order: transport check (503, nothing changed) -> checks (the person has not signed in since
+ * the last credentials mail, 60 s cooldown) -> claim the send slot (compare-and-set on `credentials_sent_at`, so parallel clicks
+ * cannot both send) -> mail the new password -> ONLY after the mail went out set it on the account and end the sessions. The row
+ * is not locked while SMTP runs. 409 reasons: `beta_request_not_accepted`, `beta_request_resend_cooldown`, `beta_request_account_active`.
+ */
 export async function resendBetaCredentials(rawId: string, adminId: string): Promise<{ mailSent: boolean }> {
   const id = betaRequestId(rawId);
-  // The row lock serialises parallel clicks: each click sets AND mails its own password, never two mails with a stale one.
-  return db.transaction(async (tx) => {
-    const [row] = await tx.select().from(betaRequests).where(eq(betaRequests.id, id)).for("update");
-    if (!row) throw new NotFoundError("Beta request not found");
-    if (row.status !== "accepted" || !row.userId) throw notAccepted();
-    const [account] = await tx.select({ id: user.id, name: user.name, email: user.email }).from(user).where(eq(user.id, row.userId));
-    if (!account) throw notAccepted();
-    const password = generateBetaPassword();
-    const ctx = await auth.$context;
-    await ctx.internalAdapter.updatePassword(account.id, await ctx.password.hash(password));
-    await ctx.internalAdapter.deleteUserSessions(account.id);
-    const sent = await deliver(id, account.email, buildCredentialsMail({ name: row.name || account.name, password }), true);
-    await tx
-      .update(betaRequests)
-      .set(sent.sent ? { credentialsSentAt: new Date(), mailError: null } : { mailError: sent.code })
-      .where(eq(betaRequests.id, id));
-    await writeAudit(tx, { eventType: "beta_request.credentials_resent", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, userId: account.id, mailSent: sent.sent } });
-    return { mailSent: sent.sent };
-  });
+  if (!mailTransportConfigured()) throw mailNotConfigured();
+  const row = await findRequest(id);
+  if (row.status !== "accepted" || !row.userId) throw notAccepted();
+  const [target] = await db.select({ id: user.id, name: user.name, email: user.email }).from(user).where(eq(user.id, row.userId));
+  if (!target) throw notAccepted();
+  const lastSent = row.credentialsSentAt;
+  if (lastSent) {
+    if (Date.now() - lastSent.getTime() < RESEND_COOLDOWN_MS) throw new ConflictError("Credentials were sent a moment ago", { details: { code: "beta_request_resend_cooldown", retryAfterSeconds: Math.ceil((RESEND_COOLDOWN_MS - (Date.now() - lastSent.getTime())) / 1000) } });
+    // The person already uses the account: do not replace a password they may have changed ("Passwort vergessen" is the way).
+    const [active] = await db.select({ id: session.id }).from(session).where(and(eq(session.userId, target.id), gt(session.createdAt, lastSent))).limit(1);
+    if (active) throw new ConflictError("The account was used since the credentials were sent", { details: { code: "beta_request_account_active" } });
+  }
+  const claimAt = new Date();
+  const [claimed] = await db
+    .update(betaRequests)
+    .set({ credentialsSentAt: claimAt })
+    .where(and(eq(betaRequests.id, id), eq(betaRequests.status, "accepted"), sql`${betaRequests.credentialsSentAt} IS NOT DISTINCT FROM ${lastSent}`))
+    .returning({ id: betaRequests.id });
+  if (!claimed) throw new ConflictError("Credentials were sent a moment ago", { details: { code: "beta_request_resend_cooldown", retryAfterSeconds: Math.ceil(RESEND_COOLDOWN_MS / 1000) } });
+  const restore = (mailError: string | null) => db.update(betaRequests).set({ credentialsSentAt: lastSent, mailError }).where(eq(betaRequests.id, id));
+
+  const password = generateBetaPassword();
+  const ctx = await auth.$context;
+  const hash = await ctx.password.hash(password);
+  const sent = await deliver(id, target.email, buildCredentialsMail({ name: row.name || target.name, password }), true);
+  if (!sent.sent) {
+    await restore(sent.code);
+    await writeAudit(db, { eventType: "beta_request.credentials_resent", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, userId: target.id, mailSent: false } });
+    return { mailSent: false };
+  }
+  try {
+    await ctx.internalAdapter.updatePassword(target.id, hash);
+    await ctx.internalAdapter.deleteUserSessions(target.id);
+  } catch (err) {
+    logger.error({ requestId: id, errName: (err as Error)?.name }, "[beta-request] mail sent but the new password could not be set");
+    await restore("password_not_set").catch(() => undefined);
+    throw new InternalError("The new password could not be set");
+  }
+  await db.update(betaRequests).set({ mailError: null }).where(eq(betaRequests.id, id));
+  await writeAudit(db, { eventType: "beta_request.credentials_resent", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, userId: target.id, mailSent: true } });
+  return { mailSent: true };
 }
