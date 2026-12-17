@@ -7,7 +7,7 @@ import { z } from "zod";
 import { user } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { betaRequests } from "../db/schema/beta-requests.js";
-import { isUniqueViolation, ValidationError } from "../lib/errors.js";
+import { InternalError, isUniqueViolation, ValidationError } from "../lib/errors.js";
 import { logger } from "../lib/logger.js";
 import { publicCaller, publicTrustedLimit } from "../lib/public-profile.js";
 import { DAY_MS, enforceLimit, envInt, HOUR_MS } from "../lib/rate-limits.js";
@@ -72,7 +72,11 @@ publicBetaRequestRoutes.post("/beta-requests", async (c) => {
       await db.insert(betaRequests).values({ name: body.name, email: body.email, referral: body.referral || null });
     } catch (err) {
       // An open request of this address exists already (partial unique index): same answer, no second row.
-      if (!isUniqueViolation(err)) throw err;
+      if (!isUniqueViolation(err)) {
+        // No `cause`: database error texts carry the parameters (name, address).
+        logger.error({ errName: (err as Error)?.name }, "[beta-request] could not store a request");
+        throw new InternalError("The request could not be stored");
+      }
     }
   }
   return c.json({ data: { status: "received" } }, 202);
