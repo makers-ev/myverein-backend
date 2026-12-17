@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { auth } from "../auth/auth.js";
-import { session, user } from "../auth/auth-schema.js";
+import { account, session, user } from "../auth/auth-schema.js";
 import { closeDatabase, db } from "../db/client.js";
 import { auditLog } from "../db/schema/audit-log.js";
 import { betaRequests } from "../db/schema/beta-requests.js";
@@ -20,12 +20,13 @@ import { publicBetaRequestRoutes } from "./public-beta-requests.js";
  * account and mails the initial password directly, decline, resend), audit without personal data, retention.
  */
 
-const mail = vi.hoisted(() => ({ attempts: [] as Array<{ to: string; subject: string; html: string; text?: string; sensitive?: boolean }>, failing: false, configured: true }));
+const mail = vi.hoisted(() => ({ attempts: [] as Array<{ to: string; subject: string; html: string; text?: string; sensitive?: boolean }>, failing: false, configured: true, onSend: null as null | (() => Promise<void>) }));
 vi.mock("../lib/email.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/email.js")>()),
   mailTransportConfigured: () => mail.configured,
   sendEmail: async (input: { to: string; subject: string; html: string; text?: string; sensitive?: boolean }) => {
     mail.attempts.push(input);
+    await mail.onSend?.();
     if (mail.failing) throw new Error(`SMTP refused ${input.to}`);
   },
 }));
@@ -46,7 +47,16 @@ const publicPost = (body: unknown, ip: string = randomUUID(), raw?: string) =>
   app.request("/public/beta-requests", { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": ip }, body: raw ?? JSON.stringify(body) });
 
 /** Pretends the last credentials mail went out a while ago (cooldown over). */
-const backdate = (id: string, seconds = 300) => db.update(betaRequests).set({ credentialsSentAt: new Date(Date.now() - seconds * 1000) }).where(eq(betaRequests.id, id));
+const backdate = async (id: string, seconds = 300) => {
+  const at = new Date(Date.now() - seconds * 1000);
+  const [row] = await db.update(betaRequests).set({ credentialsSentAt: at }).where(eq(betaRequests.id, id)).returning();
+  // The account (and its sessions) are older than the mail as well, as in real life.
+  if (row?.userId) {
+    const before = new Date(at.getTime() - 60_000);
+    await db.update(account).set({ createdAt: before, updatedAt: before }).where(eq(account.userId, row.userId));
+    await db.update(session).set({ createdAt: before }).where(eq(session.userId, row.userId));
+  }
+};
 const sqlCountLast24h = () => sql`SELECT count(*)::int AS n FROM beta_requests WHERE created_at > now() - interval '1 day'`;
 const passwordOf = (m: { text?: string }): string => /\n\n([A-Za-z0-9]{12})\n\n/.exec(m.text ?? "")![1]!;
 const requestsOf = (email: string) => db.select().from(betaRequests).where(eq(betaRequests.email, email));
@@ -71,6 +81,7 @@ describe("beta requests (Wave 21)", () => {
     mail.attempts.length = 0;
     mail.failing = false;
     mail.configured = true;
+    mail.onSend = null;
   });
 
   afterAll(async () => {
@@ -287,6 +298,8 @@ describe("beta requests (Wave 21)", () => {
       // The account exists with the (undelivered) password and holds a session.
       expect((await auth.api.signInEmail({ body: { email: addr("mailfail"), password: oldPassword }, asResponse: true })).status).toBe(200);
       expect(await db.select().from(session).where(eq(session.userId, body.data.userId))).not.toHaveLength(0);
+      // (a session older than the acceptance does not count as use of the account)
+      await db.update(session).set({ createdAt: new Date(Date.now() - 3_600_000) }).where(eq(session.userId, body.data.userId));
 
       mail.attempts.length = 0;
       mail.failing = false;
@@ -577,6 +590,63 @@ describe("beta requests (Wave 21)", () => {
       expect(await requestsOf(addr("flood"))).toHaveLength(1);
     });
 
+    it("resend after a failed or unknown mail is refused once the account was used or its password changed", async () => {
+      // failed mail, then the person signs in (they got the password some other way)
+      const a = await insertRequest("w3-session");
+      mail.failing = true;
+      const accepted = await json(await call(admin, `/admin/beta-requests/${a.id}/accept`, { method: "POST", body: {} }));
+      accountIds.push(accepted.data.userId);
+      mail.failing = false;
+      expect((await auth.api.signInEmail({ body: { email: addr("w3-session"), password: passwordOf(mail.attempts[0]!) }, asResponse: true })).status).toBe(200);
+      const used = await call(admin, `/admin/beta-requests/${a.id}/resend`, { method: "POST", body: {} });
+      expect(used.status).toBe(409);
+      expect((await json(used)).error.details.code).toBe("beta_request_account_active");
+
+      // stale-repaired request (unknown mail state): the password was changed since
+      const created = await signUpAndVerify(addr("w3-pw"), "W3 Pw");
+      accountIds.push(created.userId);
+      await db.delete(session).where(eq(session.userId, created.userId));
+      const b = await insertRequest("w3-pw", { status: "accepted", userId: created.userId, mailError: "unknown", decidedAt: new Date(Date.now() - 3_600_000) });
+      await db.update(account).set({ createdAt: new Date(Date.now() - 7_200_000), updatedAt: new Date() }).where(eq(account.userId, created.userId));
+      const changed = await call(admin, `/admin/beta-requests/${b.id}/resend`, { method: "POST", body: {} });
+      expect(changed.status).toBe(409);
+      expect((await json(changed)).error.details.code).toBe("beta_request_account_active");
+      expect(mail.attempts.length).toBe(1);
+    });
+
+    it("resend recreates a missing credential row (crash between user and account insert)", async () => {
+      const ctx = await auth.$context;
+      const bare = await ctx.internalAdapter.createUser({ email: addr("w4"), name: "W4", emailVerified: true, role: "user" } as never);
+      accountIds.push(bare.id);
+      expect(await db.select().from(account).where(eq(account.userId, bare.id))).toHaveLength(0);
+      const row = await insertRequest("w4", { status: "accepted", userId: bare.id, mailError: "unknown", decidedAt: new Date(Date.now() - 3_600_000) });
+      const res = await call(admin, `/admin/beta-requests/${row.id}/resend`, { method: "POST", body: {} });
+      expect(res.status).toBe(200);
+      expect((await json(res)).data).toEqual({ mailSent: true });
+      expect(await db.select().from(account).where(eq(account.userId, bare.id))).toHaveLength(1);
+      expect((await auth.api.signInEmail({ body: { email: addr("w4"), password: passwordOf(mail.attempts[0]!) }, asResponse: true })).status).toBe(200);
+    });
+
+    it("reports a lost request row at the end of an acceptance instead of a silent success", async () => {
+      const row = await insertRequest("lost");
+      mail.onSend = async () => { await db.delete(betaRequests).where(eq(betaRequests.id, row.id)); };
+      const res = await call(admin, `/admin/beta-requests/${row.id}/accept`, { method: "POST", body: {} });
+      expect(res.status).toBe(500);
+      const account = await db.query.user.findFirst({ where: eq(user.email, addr("lost")) });
+      expect(account).toBeDefined();
+      accountIds.push(account!.id);
+    });
+
+    it("answers a database error on storing a public request without name or address", async () => {
+      const spy = vi.spyOn(db, "insert").mockImplementationOnce((() => { throw new Error(`insert into beta_requests params: Secret Name, ${addr("dberr")}`); }) as never);
+      const res = await publicPost({ name: "Secret Name", email: addr("dberr") });
+      spy.mockRestore();
+      expect(res.status).toBe(500);
+      const text = await res.text();
+      expect(text).not.toContain(addr("dberr"));
+      expect(text).not.toContain("Secret Name");
+    });
+
     it("carries the 'not requested' sentence in both mails", async () => {
       const a = await insertRequest("sentence-a");
       accountIds.push((await json(await call(admin, `/admin/beta-requests/${a.id}/accept`, { method: "POST", body: {} }))).data.userId);
@@ -620,7 +690,9 @@ describe("beta requests (Wave 21)", () => {
       const newDeclined = await insertRequest("r-new-declined", { status: "declined", createdAt: old(200), decidedAt: old(5) });
       const oldAccepted = await insertRequest("r-old-accepted", { status: "accepted", createdAt: old(60), decidedAt: old(31) });
       const newAccepted = await insertRequest("r-new-accepted", { status: "accepted", createdAt: old(60), decidedAt: old(29) });
-      const accepting = await insertRequest("r-accepting", { status: "accepting", createdAt: old(40), decidedAt: new Date() });
+      const accepting = await insertRequest("r-accepting", { status: "accepting", createdAt: old(200), decidedAt: new Date() });
+      const mailProblem = await insertRequest("r-mail-problem", { status: "accepted", createdAt: old(60), decidedAt: old(40), mailError: "send_failed" });
+      const oldMailProblem = await insertRequest("r-old-mail-problem", { status: "accepted", createdAt: old(150), decidedAt: old(100), mailError: "unknown" });
       const oldAccepting = await insertRequest("r-old-accepting", { status: "accepting", createdAt: old(120), decidedAt: old(119) });
       const exists = async (id: string) => (await db.select().from(betaRequests).where(eq(betaRequests.id, id))).length === 1;
 
@@ -639,6 +711,9 @@ describe("beta requests (Wave 21)", () => {
       expect(await exists(oldDeclined.id)).toBe(false);
       expect(await exists(oldAccepted.id)).toBe(false);
       expect(await exists(oldAccepting.id)).toBe(false);
+      expect(await exists(oldMailProblem.id)).toBe(false);
+      // A mail problem waits for the long period; a young claim is no stale one whatever the request's age.
+      expect(await exists(mailProblem.id)).toBe(true);
       for (const kept of [newPending, newDeclined, newAccepted, accepting]) expect(await exists(kept.id), kept.email).toBe(true);
       // The account of an accepted request is not touched; an address can be requested again afterwards.
       expect((await publicPost({ name: "Back", email: addr("r-old-pending") })).status).toBe(202);

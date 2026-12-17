@@ -81,7 +81,8 @@ export async function sendEmail({
     return;
   }
   if (resend) {
-    await resend.emails.send({
+    // The Resend SDK does not throw: it answers `{ data, error }`.
+    const result = await resend.emails.send({
       from,
       to,
       subject,
@@ -90,6 +91,12 @@ export async function sendEmail({
       ...extras,
       attachments: attachments?.map(({ filename, path, cid }) => ({ filename, path, contentId: cid })),
     });
+    const error = result?.error;
+    if (error) {
+      // Name only: the message of a provider error may carry the recipient.
+      if (sensitive) throw new Error("send_failed");
+      logger.warn({ subject, errName: (error as { name?: string }).name }, "[email] resend rejected the mail");
+    }
     return;
   }
   if (sensitive) throw new Error("mail_not_configured");
