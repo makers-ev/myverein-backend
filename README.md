@@ -228,7 +228,6 @@ Layout:
 
 ```
 src/
-├── metrics-server.ts # opt-in Prometheus listener on METRICS_PORT (GET /metrics only), started by index.ts and worker.ts
 ├── auth/             # Better Auth instance, generated schema, RBAC statements
 ├── db/                # Drizzle client, migrations, app-owned schema (club_members, member_categories, club_member_departments,
 │                       #   club_member_status_history, club_member_invites, club_settings, club_exit_requests, club_memberships [deprecated, read-only], departments,
@@ -243,6 +242,7 @@ src/
 ├── middleware/         # session-guard, club-guard, rate-limit, request-id, metrics
 ├── routes/            # health, club-overview (today, search), club-members, club-exit-requests, club-settings, club-stats, club-applications, club-registrations, admin-club-registrations, departments, club-info, calendars, events, availability,
 │                       #   meetings, locations, inventory-items, media, my-clubs, club-announcements (+ club-inbox), notification-preferences (+ unsubscribe), push-tokens, notifications, internal-stats, admin-stats, admin-clubs, admin-emails, admin-jobs, admin-notifications, admin-notification-templates, forms, club-forms, form-submissions, member-fields, club-member-custom-fields
+├── metrics-server.ts # opt-in Prometheus listener on METRICS_PORT (GET /metrics only), started by index.ts and worker.ts
 └── scripts/           # seed-admin, seed-club (CLI, not server runtime)
 ```
 
@@ -2941,7 +2941,7 @@ All variables live in `.env.example`. Wave 10 B1/B2 (privacy foundation, audit l
 | `BETA_REQUEST_IP_LIMIT_PER_HOUR` / `BETA_REQUEST_EMAIL_LIMIT_PER_DAY` | no | DB-backed limits of the public beta access request `POST /public/beta-requests`: per client and hour (default `5`; the trusted website server uses `PUBLIC_CLUB_TRUSTED_LIMIT_PER_HOUR` like the other public forms) and per address and day (default `3`); exceeding answers `429` |
 | `PUBLIC_CLUB_SITEMAP_LIMIT_PER_HOUR` | no | Requests to the public club sitemap per client and hour (default `120`; the trusted website server uses its shared bucket) |
 | `PORT` | no | Port the Hono server listens on (default `3000`) |
-| `METRICS_PORT` | no | Opt-in Prometheus listener: when set, a second minimal server binds `0.0.0.0:<port>` and serves `GET /metrics` (everything else 404). Unset (or empty) = no second port; must differ from `PORT` (startup fails otherwise); if the port is taken the error is logged and the process keeps running without metrics. **No auth**, cluster-internal only: never expose it via Service/Ingress/Caddy. The app port never serves `/metrics`. A stand-alone worker (`dist/worker.js`) reads its own `METRICS_PORT`. See [Metrics](#metrics) |
+| `METRICS_PORT` | no | Opt-in Prometheus listener: when set, a second minimal server binds `0.0.0.0:<port>` and serves `GET /metrics` (everything else 404). Unset (or empty) = no second port; must differ from `PORT` (startup fails otherwise); if the port is taken the error is logged and the process keeps running without metrics. **No auth**, cluster-internal only: never expose it via Service/Ingress/Caddy. The app port never serves `/metrics`. A stand-alone worker (`dist/worker.js`) reads its own `METRICS_PORT` and checks it against `PORT` (default 3000) as well; a clash with a sidecar port only logs `EADDRINUSE`. The value is validated before the media sweeper or job worker starts. See [Metrics](#metrics) |
 | `COOKIE_DOMAIN` | no | Registrable base domain (e.g. `example.com`) for cross-subdomain session cookies; only effective when `BACKEND_URL` is `https://` |
 | `BIND_HOST` | no | Host interface `compose.yml` binds the backend port to (default `127.0.0.1`, loopback only; set `0.0.0.0` only for LAN device testing). Read by compose, not by the Node process |
 | `UPLOADS_DIR` | no | Local-disk root for uploaded files (photos and club registration proofs; only `src/lib/media.ts` reads/writes it) (defaults to `./uploads` for host-mode dev; the Docker image sets `/data/uploads`, mounted as the `uploads` named volume in `compose.yml` so the non-root `hono` user can write and files survive redeploys), served back through the media layer (signed `GET /media/<key>` or an authenticated stream). See `src/lib/storage.ts` |
@@ -3067,21 +3067,23 @@ restart without rebuilding, seed/promote an admin).
 
 ## Metrics
 
-Prometheus metrics (`prom-client`, registry in `src/lib/metrics.ts`) are served by a **separate listener** (`src/metrics-server.ts`) that only starts when `METRICS_PORT` is set, binds `0.0.0.0`, answers `GET /metrics` in Prometheus text format and 404s everything else. It has no authentication: keep it cluster-internal (no Service/Ingress/Caddy route; the app port itself returns 404 for `/metrics`). The listener is started by `src/index.ts` and by the stand-alone worker `src/worker.ts`, and closed in their shutdown handlers. When the job worker runs inside the API process (default), job metrics come from the API's listener; with `WORKER_ENABLED=false` give the worker process its own `METRICS_PORT`.
+Prometheus metrics (`prom-client`, registry in `src/lib/metrics.ts`) are served by a **separate listener** (`src/metrics-server.ts`) that only starts when `METRICS_PORT` is set, binds `0.0.0.0`, answers `GET /metrics` in Prometheus text format and 404s everything else. It has no authentication: keep it cluster-internal (no Service/Ingress/Caddy route; the app port itself returns 404 for `/metrics`). The listener is started by `src/index.ts` and by the stand-alone worker `src/worker.ts`, and closed in their shutdown handlers. When the job worker runs inside the API process (default), job metrics come from the API's listener; with `WORKER_ENABLED=false` give the worker process its own `METRICS_PORT`. `METRICS_PORT` is validated before the media sweeper and job worker start, so an invalid value fails fast. The worker also checks it against `PORT` (default 3000); a clash with another process (e.g. a sidecar) only logs `EADDRINUSE` and the process keeps running without metrics.
+
+**Compose / `deploy.sh`.** The container port is not published: do not add a `ports:` mapping for it. A scraper has to join the compose docker network and reach `backend:<METRICS_PORT>`. **Host mode** (`npm start` / `node dist/index.js`): the listener always binds `0.0.0.0` and ignores `BIND_HOST`, and it has no authentication. Never run a host with `METRICS_PORT` set on a publicly reachable machine without a firewall rule that blocks the port.
 
 | Metric | Labels | Notes |
 |---|---|---|
 | default `process_*` / `nodejs_*` | none | `collectDefaultMetrics` |
-| `http_requests_total` | `method`, `route`, `status` | `route` is the matched pattern (`/club-members/:id`), never the raw path; no match = `unmatched`; unusual methods become `other` |
+| `http_requests_total` | `method`, `route`, `status` | `route` is the matched pattern (`/club-members/:id`), never the raw path; the first matching concrete handler wins, as in Hono (`/club-members/stats` registered before `/:id` is labelled `/club-members/stats`); no match = `unmatched`; `OPTIONS` answered without a handler (CORS preflight) = `preflight`; unusual methods become `other` |
 | `http_request_duration_seconds` | `method`, `route`, `status` | histogram, buckets 0.005 to 10 s |
 | `app_db_pool_connections` | `state` = `total`/`idle`/`waiting` | read from the `pg` pool at scrape time |
 | `app_logins_total` | `result` = `success`/`failure` | e-mail sign-in (Better Auth `hooks.after`); `success` = password accepted, a 2FA second step is not counted separately; failures include validation errors. Requests rejected by Better Auth's own rate limit never reach the hook and only show up in `http_requests_total` with `status="429"` |
-| `app_signups_total` | none | every created account (`databaseHooks.user.create.after`), including invited, admin and seed accounts |
+| `app_signups_total` | none | every created account (`databaseHooks.user.create.after`), including invited and admin accounts (the CLI seed scripts run without a listener, so seed-created accounts never appear in a scrape) |
 | `app_emails_total` | `result` = `sent`/`failed` | `sendEmail()` (the dev log fallback is not counted) |
-| `app_job_runs_total` | `type`, `result` = `success`/`failure` | one per job handler attempt in the queue worker; `type` is the registered job type (a fixed set). The label is `type` because `job` is reserved |
+| `app_job_runs_total` | `type`, `result` = `success`/`failure` | one per job handler attempt in the queue worker (success only once the job is marked done; an attempt whose completion write throws counts as failure); `type` is the registered job type (a fixed set). The label is `type` because `job` is reserved |
 | `app_job_last_success_timestamp_seconds` | `type` | Unix time of the last successful run of that job type in this process; alert on `time() - ...` for recurring jobs |
 | `app_media_uploads_total` | none | files accepted by `storeUpload` (the media layer); counted when the registry row was written, a caller-owned transaction that rolls back later is not undone |
-| `app_push_total` | `result` = `sent`/`failed` | push deliveries settled by `notify.push` (sent = at least one device accepted); a transport failure that is retried is not counted until it settles |
+| `app_push_total` | `result` = `sent`/`failed` | push deliveries settled by `notify.push` (sent = at least one device accepted); a transport failure that is retried is not counted until it settles; on the final attempt every still-open delivery counts once as `failed` |
 
 Only low-cardinality labels are allowed: never club ids, member ids, names or e-mails, and never the reserved labels `app`, `env`, `job`, `instance`, `pod`, `namespace`, `component`, `container` (the scraper adds its own). All metrics are created through guarded factories in `src/lib/metrics.ts` (`defineCounter`/`defineGauge`/`defineHistogram`) that reject these names at startup; a test checks every registered metric's `labelNames`. The guard checks label names only, not label values. Business counters must be named `app_<thing>_total`.
 

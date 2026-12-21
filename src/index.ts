@@ -10,7 +10,7 @@ import { AppError, NotFoundError, toAppError } from "./lib/errors.js";
 import { logger } from "./lib/logger.js";
 import { registerAllJobs, startJobWorker, workerEnabled } from "./lib/jobs/index.js";
 import { startMediaSweeper } from "./lib/media.js";
-import { startMetricsServer } from "./metrics-server.js";
+import { parseMetricsPort, startMetricsServer } from "./metrics-server.js";
 import { metrics } from "./middleware/metrics.js";
 import { type LoggerEnv, requestId } from "./middleware/request-id.js";
 import { adminBetaRequestRoutes } from "./routes/admin-beta-requests.js";
@@ -226,6 +226,9 @@ const port = Number(process.env.PORT ?? 3000);
 // needs an explicit opt-in, same reasoning as mycouple-backend's BIND_HOST.
 const hostname = process.env.BIND_HOST ?? "127.0.0.1";
 
+// Fail fast on an invalid METRICS_PORT before any background loop starts.
+const metricsPort = parseMetricsPort();
+
 // Unused uploads (POST /media files no feature row claimed) are removed after MEDIA_UNATTACHED_TTL_HOURS.
 const stopMediaSweeper = startMediaSweeper();
 // Abandoned application drafts (and their files) are removed by the job `form_cleanup_sweep` (see registerAllJobs).
@@ -235,7 +238,7 @@ registerAllJobs();
 const jobWorker = workerEnabled() ? startJobWorker() : null;
 
 // Opt-in, cluster-internal Prometheus listener (only when METRICS_PORT is set; never on the app port).
-const metricsServer = startMetricsServer((p) => logger.info(`Metrics listener on 0.0.0.0:${p}`));
+const metricsServer = startMetricsServer((p) => logger.info(`Metrics listener on 0.0.0.0:${p}`), metricsPort);
 
 const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   logger.info(`Server is running on http://${hostname}:${info.port}`);

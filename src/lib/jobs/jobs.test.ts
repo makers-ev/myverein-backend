@@ -97,6 +97,22 @@ describe("worker", () => {
     expect(last).not.toContain(`type="${bad}"`);
   });
 
+  it("counts an attempt whose completion throws as failure only, not also as success", async () => {
+    const type = `${P}-complete-throws`;
+    const registry = new JobRegistry();
+    registry.registerJob(type, async () => undefined);
+    await enqueue({ type, maxAttempts: 1 });
+    const w = worker(registry);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (w as any).complete = async () => {
+      throw new Error("db down");
+    };
+    await w.drain();
+    const runs = await metricsRegistry.getSingleMetricAsString("app_job_runs_total");
+    expect(runs).toContain(`app_job_runs_total{type="${type}",result="failure"} 1`);
+    expect(runs).not.toContain(`app_job_runs_total{type="${type}",result="success"}`);
+  });
+
   it("processes every job exactly once with two parallel workers", async () => {
     const type = `${P}-parallel`;
     const registry = new JobRegistry();

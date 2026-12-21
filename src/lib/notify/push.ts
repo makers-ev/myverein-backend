@@ -290,6 +290,7 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
       logger.error({ deliveries: chunk.length, attempt: job.attempt, final, errMessage: message.slice(0, 120) }, "[notify] push request failed");
       if (final) {
         const open = chunks.slice(chunks.indexOf(chunk)).flat().map((d) => d.id);
+        for (let n = 0; n < open.length; n++) incCounter("app_push_total", { result: "failed" });
         await db.update(messageDeliveries).set({ status: "failed", errorCode: "push_failed", attempts: job.attempt }).where(and(inArray(messageDeliveries.id, open), eq(messageDeliveries.status, "queued")));
         return;
       }

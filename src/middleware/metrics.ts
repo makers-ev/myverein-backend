@@ -38,13 +38,16 @@ function normaliseMethod(method: string): string {
 }
 
 /**
- * Last matched entry with a concrete method. Catch-all `use("*")` middleware (method ALL, e.g. of sub-apps mounted on a
+ * First matched entry with a concrete method (Hono answers with the first concrete handler, so `/stats` registered before
+ * `/:id` is `/stats`). OPTIONS requests answered without any such handler (CORS preflight) are `preflight`. Catch-all `use("*")` middleware (method ALL, e.g. of sub-apps mounted on a
  * prefix) is skipped so endpoints do not collapse into `<prefix>/*` and sub-app 404s are `unmatched`.
  */
 function resolveRoute(c: Context): string {
   try {
     const handlers = matchedRoutes(c).filter((r) => r.method !== "ALL");
-    return handlers.at(-1)?.path || "unmatched";
+    const first = handlers[0]?.path;
+    if (first) return first;
+    return c.req.method.toUpperCase() === "OPTIONS" ? "preflight" : "unmatched";
   } catch {
     return "unmatched";
   }

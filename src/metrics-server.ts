@@ -13,8 +13,8 @@ metricsApp.get("/metrics", async (c) => {
   return c.body(body, 200, { "Content-Type": registry.contentType });
 });
 
-/** Starts the metrics listener only when `METRICS_PORT` is set; returns null otherwise (no second port, no side effects). */
-export function startMetricsServer(onListen?: (port: number) => void): ServerType | null {
+/** Validates `METRICS_PORT` (throws on an invalid value or a clash with `PORT`); returns null when unset. Call before starting anything else. */
+export function parseMetricsPort(): number | null {
   const raw = process.env.METRICS_PORT;
   if (!raw) return null;
   // 0 = ephemeral port (tests); `onListen` reports the real one.
@@ -22,6 +22,13 @@ export function startMetricsServer(onListen?: (port: number) => void): ServerTyp
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`METRICS_PORT is not a valid port: ${raw}`);
   const appPort = Number(process.env.PORT ?? 3000);
   if (port === appPort) throw new Error(`METRICS_PORT (${port}) must differ from PORT (${appPort}): the metrics listener needs its own port`);
+  return port;
+}
+
+/** Starts the metrics listener only when `METRICS_PORT` is set; returns null otherwise (no second port, no side effects). */
+export function startMetricsServer(onListen?: (port: number) => void, parsedPort: number | null = parseMetricsPort()): ServerType | null {
+  if (parsedPort === null) return null;
+  const port = parsedPort;
   const server = serve({ fetch: metricsApp.fetch, port, hostname: "0.0.0.0" }, (info) => onListen?.(info.port));
   // Without a listener an EADDRINUSE would crash the process as an unhandled 'error' event; the app itself keeps running.
   server.on("error", (err: NodeJS.ErrnoException) => {

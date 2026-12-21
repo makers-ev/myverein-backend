@@ -86,6 +86,36 @@ describe("metrics middleware", () => {
     expect(text).toContain('http_requests_total{method="GET",route="/odd-route",status="500"}');
   });
 
+  it("labels with the first concrete handler (/stats before /:id) and guards answering first keep the endpoint pattern", async () => {
+    const a = new Hono();
+    a.use("*", metrics);
+    a.use("/things/*", async (_c, next) => next());
+    a.get("/things/stats", (c) => c.text("stats"));
+    a.get("/things/:id", (c) => c.text("id"));
+    a.use("/locked/*", async (c) => c.json({ error: "no" }, 401));
+    a.get("/locked/area", (c) => c.text("never"));
+    await a.request("/things/stats");
+    await a.request("/things/42");
+    expect((await a.request("/locked/area")).status).toBe(401);
+    const text = await scrape();
+    expect(text).toContain('http_requests_total{method="GET",route="/things/stats",status="200"}');
+    expect(text).toContain('http_requests_total{method="GET",route="/things/:id",status="200"}');
+    expect(text).toContain('http_requests_total{method="GET",route="/locked/area",status="401"}');
+  });
+
+  it("labels OPTIONS without a matched handler as preflight", async () => {
+    const a = new Hono();
+    a.use("*", metrics);
+    a.use("*", async (c, next) => {
+      if (c.req.method === "OPTIONS") return c.body(null, 204);
+      await next();
+    });
+    a.get("/pf-target", (c) => c.text("ok"));
+    expect((await a.request("/pf-target", { method: "OPTIONS" })).status).toBe(204);
+    const text = await scrape();
+    expect(text).toContain('http_requests_total{method="OPTIONS",route="preflight",status="204"}');
+  });
+
   it("normalises unusual methods to other", async () => {
     const a = new Hono();
     a.use("*", metrics);
