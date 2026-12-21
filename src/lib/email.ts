@@ -2,7 +2,7 @@ import { Resend } from "resend";
 import nodemailer from "nodemailer";
 
 import { logger } from "./logger.js";
-import { incCounter } from "./metrics.js";
+import { recordMail } from "./metrics.js";
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
@@ -44,16 +44,7 @@ export function formatFrom(emailFrom: string, displayName?: string | null): stri
 /** True when a mail transport (SMTP or Resend) is configured; without one `sensitive` mails cannot be sent. */
 export const mailTransportConfigured = (): boolean => smtpTransport !== null || resend !== null;
 
-export async function sendEmail(args: Parameters<typeof deliverEmail>[0]): Promise<void> {
-  try {
-    await deliverEmail(args);
-  } catch (err) {
-    incCounter("app_emails_total", { result: "failed" });
-    throw err;
-  }
-}
-
-async function deliverEmail({
+export async function sendEmail({
   to,
   subject,
   html,
@@ -87,36 +78,47 @@ async function deliverEmail({
     ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
   };
   if (smtpTransport) {
-    await smtpTransport.sendMail({ from, to, subject, html, ...(text ? { text } : {}), attachments, ...extras });
-    incCounter("app_emails_total", { result: "sent" });
+    try {
+      await smtpTransport.sendMail({ from, to, subject, html, ...(text ? { text } : {}), attachments, ...extras });
+    } catch (err) {
+      recordMail("failed");
+      throw err;
+    }
+    recordMail("sent");
     return;
   }
   if (resend) {
     // The Resend SDK does not throw: it answers `{ data, error }`.
-    const result = await resend.emails.send({
-      from,
-      to,
-      subject,
-      html,
-      ...(text ? { text } : {}),
-      ...extras,
-      attachments: attachments?.map(({ filename, path, cid }) => ({ filename, path, contentId: cid })),
-    });
+    let result: Awaited<ReturnType<typeof resend.emails.send>>;
+    try {
+      result = await resend.emails.send({
+        from,
+        to,
+        subject,
+        html,
+        ...(text ? { text } : {}),
+        ...extras,
+        attachments: attachments?.map(({ filename, path, cid }) => ({ filename, path, contentId: cid })),
+      });
+    } catch (err) {
+      recordMail("failed");
+      throw err;
+    }
     const error = result?.error;
     if (error) {
+      recordMail("failed");
       // Name only: the message of a provider error may carry the recipient.
-      // A sensitive mail throws below and is counted as failed by `sendEmail`; count the silent failure only here.
       if (sensitive) throw new Error("send_failed");
       logger.warn({ subject, errName: (error as { name?: string }).name }, "[email] resend rejected the mail");
-      incCounter("app_emails_total", { result: "failed" });
       return;
     }
-    incCounter("app_emails_total", { result: "sent" });
+    recordMail("sent");
     return;
   }
   if (sensitive) throw new Error("mail_not_configured");
   // Dev fallback: neither SMTP nor Resend configured -> log instead of
   // sending, so the template works out of the box with zero external accounts.
+  recordMail("skipped");
   logger.info({ to, subject }, "[email:dev] sending skipped, no SMTP_HOST/RESEND_API_KEY -- logging instead");
   logger.info(html);
 }

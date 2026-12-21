@@ -53,9 +53,11 @@ export const httpRequestDuration = defineHistogram({
 
 /** Business counters: name `app_<thing>_total`, fixed low-cardinality label set per counter. */
 const businessCounters = {
-  app_logins_total: { help: "Email sign-in attempts", labelNames: ["result"] },
+  app_logins_total: { help: "Logins by result: success = a session was created (incl. 2FA completion, social sign-in, sign-up session); failure = a rejected e-mail sign-in", labelNames: ["result"] },
   app_signups_total: { help: "Accounts created", labelNames: [] },
-  app_emails_total: { help: "Outgoing e-mails", labelNames: ["result"] },
+  app_mail_sent_total: { help: "Outgoing mails by result (sent = transport accepted, failed = transport error, skipped = no transport configured)", labelNames: ["result"] },
+  app_beta_requests_total: { help: "Outcomes of the public beta request intake (the HTTP answer is the same for most of them)", labelNames: ["result"] },
+  app_beta_decisions_total: { help: "Beta request decisions that really succeeded", labelNames: ["decision"] },
   app_job_runs_total: { help: "Job queue handler runs (one per attempt) by job type", labelNames: ["type", "result"] },
   app_media_uploads_total: { help: "Files accepted by the media upload layer", labelNames: [] },
   app_push_total: { help: "Push deliveries settled by the push channel", labelNames: ["result"] },
@@ -77,6 +79,21 @@ export function defineCounter(name: string, help: string, labelNames: readonly s
 
 for (const [name, def] of Object.entries(businessCounters)) defineCounter(name, def.help, def.labelNames);
 
+export const LOGIN_RESULTS = ["success", "failure"] as const;
+export const MAIL_RESULTS = ["sent", "failed", "skipped"] as const;
+export const BETA_REQUEST_RESULTS = ["received", "duplicate", "existing_account", "honeypot", "rate_limited", "daily_cap", "invalid"] as const;
+export const BETA_DECISIONS = ["accepted", "declined"] as const;
+
+/** Every known label combination starts at 0 so `rate()`/`increase()` work from the first event. */
+function preinitialize(): void {
+  for (const result of LOGIN_RESULTS) counters.get("app_logins_total")?.inc({ result }, 0);
+  counters.get("app_signups_total")?.inc(0);
+  for (const result of MAIL_RESULTS) counters.get("app_mail_sent_total")?.inc({ result }, 0);
+  for (const result of BETA_REQUEST_RESULTS) counters.get("app_beta_requests_total")?.inc({ result }, 0);
+  for (const decision of BETA_DECISIONS) counters.get("app_beta_decisions_total")?.inc({ decision }, 0);
+}
+preinitialize();
+
 /** Increment a predefined business counter. Never throws: metrics must not break a request. */
 export function incCounter(name: BusinessCounterName, labels: Record<string, string> = {}): void {
   try {
@@ -85,6 +102,10 @@ export function incCounter(name: BusinessCounterName, labels: Record<string, str
     /* ignore */
   }
 }
+
+export const recordMail = (result: (typeof MAIL_RESULTS)[number]): void => incCounter("app_mail_sent_total", { result });
+export const recordBetaRequest = (result: (typeof BETA_REQUEST_RESULTS)[number]): void => incCounter("app_beta_requests_total", { result });
+export const recordBetaDecision = (decision: (typeof BETA_DECISIONS)[number]): void => incCounter("app_beta_decisions_total", { decision });
 
 /** Last successful handler run per job type in this process. `type` (not `job`, which is reserved) is the registered job type. */
 export const jobLastSuccess = defineGauge({

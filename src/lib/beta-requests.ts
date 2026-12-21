@@ -10,6 +10,7 @@ import { mailTransportConfigured, sendEmail } from "./email.js";
 import { ConflictError, InternalError, NotFoundError, ServiceUnavailableError } from "./errors.js";
 import { writeAudit } from "./audit.js";
 import { logger } from "./logger.js";
+import { recordBetaDecision } from "./metrics.js";
 import { isUuid } from "./club-registrations.js";
 
 /**
@@ -193,6 +194,7 @@ export async function acceptBetaRequest(rawId: string, adminId: string): Promise
     logger.error({ requestId: id, errName: (err as Error)?.name }, "[beta-request] could not record the acceptance");
     throw err;
   }
+  recordBetaDecision("accepted");
   await writeAudit(db, { eventType: "beta_request.accepted", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, status: "accepted", userId, mailSent: sent.sent } });
   return { status: "accepted", mailSent: sent.sent, userId };
 }
@@ -204,6 +206,7 @@ export async function declineBetaRequest(rawId: string, adminId: string, sendMai
     await findRequest(id);
     throw notPending();
   }
+  recordBetaDecision("declined");
   let mailSent = false;
   if (sendMail) {
     const sent = await deliver(id, declined.email, buildDeclineMail({ name: declined.name }), false);

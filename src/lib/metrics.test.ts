@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { assertAllowedLabels, defineCounter, defineGauge, defineHistogram, incCounter, recordJobRun, registerDbPoolMetrics, registry, RESERVED_LABELS } from "./metrics.js";
+import { assertAllowedLabels, defineCounter, defineGauge, defineHistogram, incCounter, recordBetaDecision, recordBetaRequest, recordJobRun, recordMail, registerDbPoolMetrics, registry, RESERVED_LABELS } from "./metrics.js";
 
 describe("metrics label guard", () => {
   it("rejects every reserved label", () => {
@@ -49,5 +49,29 @@ describe("metrics label guard", () => {
     expect(runs).toContain('app_job_runs_total{type="unit.job",result="failure"} 1');
     expect(runs).toContain('app_job_runs_total{type="unit.job",result="success"} 1');
     expect(await registry.getSingleMetricAsString("app_job_last_success_timestamp_seconds")).toMatch(/\{type="unit.job"\} 1\d{9}/);
+  });
+});
+
+describe("business record helpers", () => {
+  const read = async (name: string, key: string, value: string) => {
+    const m = (await registry.getMetricsAsJSON()).find((x) => x.name === name);
+    return m?.values.find((v) => v.labels[key] === value)?.value ?? 0;
+  };
+
+  it("pre-initializes every known label combination to 0", async () => {
+    for (const r of ["sent", "failed", "skipped"]) expect(await read("app_mail_sent_total", "result", r)).toBeGreaterThanOrEqual(0);
+    const text = await registry.getSingleMetricAsString("app_beta_requests_total");
+    for (const r of ["received", "duplicate", "existing_account", "honeypot", "rate_limited", "daily_cap", "invalid"]) expect(text).toContain(`result="${r}"`);
+    expect(await registry.getSingleMetricAsString("app_beta_decisions_total")).toContain('decision="declined"');
+  });
+
+  it("counts mail, beta requests and beta decisions", async () => {
+    const [m, b, d] = [await read("app_mail_sent_total", "result", "skipped"), await read("app_beta_requests_total", "result", "honeypot"), await read("app_beta_decisions_total", "decision", "accepted")];
+    recordMail("skipped");
+    recordBetaRequest("honeypot");
+    recordBetaDecision("accepted");
+    expect(await read("app_mail_sent_total", "result", "skipped")).toBe(m + 1);
+    expect(await read("app_beta_requests_total", "result", "honeypot")).toBe(b + 1);
+    expect(await read("app_beta_decisions_total", "decision", "accepted")).toBe(d + 1);
   });
 });

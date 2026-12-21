@@ -3,6 +3,7 @@ import type { ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 
 import { logger } from "./lib/logger.js";
+import "./lib/jobs-metrics.js"; // registers app_jobs_pending
 import { registry } from "./lib/metrics.js";
 
 /** Minimal app: GET /metrics only, everything else 404. No auth, so it must never be exposed outside the cluster. */
