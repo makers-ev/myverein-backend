@@ -2,6 +2,7 @@ import { Resend } from "resend";
 import nodemailer from "nodemailer";
 
 import { logger } from "./logger.js";
+import { incCounter } from "./metrics.js";
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
@@ -43,7 +44,16 @@ export function formatFrom(emailFrom: string, displayName?: string | null): stri
 /** True when a mail transport (SMTP or Resend) is configured; without one `sensitive` mails cannot be sent. */
 export const mailTransportConfigured = (): boolean => smtpTransport !== null || resend !== null;
 
-export async function sendEmail({
+export async function sendEmail(args: Parameters<typeof deliverEmail>[0]): Promise<void> {
+  try {
+    await deliverEmail(args);
+  } catch (err) {
+    incCounter("app_emails_total", { result: "failed" });
+    throw err;
+  }
+}
+
+async function deliverEmail({
   to,
   subject,
   html,
@@ -70,7 +80,7 @@ export async function sendEmail({
   replyTo?: string | null;
   /** Extra headers, e.g. `List-Unsubscribe`. */
   headers?: Record<string, string>;
-}) {
+}): Promise<void> {
   const from = formatFrom(process.env.EMAIL_FROM!, fromName);
   const extras = {
     ...(replyTo ? { replyTo } : {}),
@@ -78,6 +88,7 @@ export async function sendEmail({
   };
   if (smtpTransport) {
     await smtpTransport.sendMail({ from, to, subject, html, ...(text ? { text } : {}), attachments, ...extras });
+    incCounter("app_emails_total", { result: "sent" });
     return;
   }
   if (resend) {
@@ -94,9 +105,13 @@ export async function sendEmail({
     const error = result?.error;
     if (error) {
       // Name only: the message of a provider error may carry the recipient.
+      // A sensitive mail throws below and is counted as failed by `sendEmail`; count the silent failure only here.
       if (sensitive) throw new Error("send_failed");
       logger.warn({ subject, errName: (error as { name?: string }).name }, "[email] resend rejected the mail");
+      incCounter("app_emails_total", { result: "failed" });
+      return;
     }
+    incCounter("app_emails_total", { result: "sent" });
     return;
   }
   if (sensitive) throw new Error("mail_not_configured");

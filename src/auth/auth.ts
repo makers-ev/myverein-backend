@@ -2,7 +2,7 @@ import "dotenv/config";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { expo } from "@better-auth/expo";
-import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
+import { APIError, createAuthMiddleware, getSessionFromCtx, isAPIError } from "better-auth/api";
 import { eq } from "drizzle-orm";
 import { admin, bearer, openAPI, organization, twoFactor } from "better-auth/plugins";
 
@@ -14,6 +14,7 @@ import { recordKeyReturnsForRemovedAccount } from "../lib/key-returns.js";
 import { ConflictError } from "../lib/errors.js";
 import { inviteLinkContext } from "../lib/invite-context.js";
 import { logger } from "../lib/logger.js";
+import { incCounter } from "../lib/metrics.js";
 import { notification, notificationTemplate } from "../db/schema/notifications.js";
 import { changesAfterUserUpdate, rememberBeforeUserUpdate, type HookContext } from "../lib/account-change-tracker.js";
 import { notifyAccountChange } from "../lib/account-notify.js";
@@ -284,6 +285,13 @@ export const auth = betterAuth({
     }),
     // Security notice for a password changed while signed in (own change, or set by a platform admin) -- G8.
     after: createAuthMiddleware(async (ctx) => {
+      // Business metric only (no behaviour change): e-mail sign-in attempts by outcome, no identifiers.
+      if (ctx.path === "/sign-in/email") {
+        const returned: unknown = ctx.context.returned;
+        const failed = isAPIError(returned) || (returned instanceof Response && returned.status >= 400);
+        incCounter("app_logins_total", { result: failed ? "failure" : "success" });
+        return;
+      }
       if (ctx.path !== "/change-password" && ctx.path !== "/admin/set-user-password") return;
       if (ctx.context.returned instanceof Error) return; // the change failed
       const adminTarget = ctx.path === "/admin/set-user-password" && typeof (ctx.body as { userId?: unknown } | undefined)?.userId === "string" ? (ctx.body as { userId: string }).userId : null;
@@ -335,6 +343,7 @@ export const auth = betterAuth({
       },
       create: {
         after: async (createdUser) => {
+          incCounter("app_signups_total");
           // System notification (ADR-006): rendered client-side from
           // `translationKey`/`paramsJson` in the viewer's own language by
           // default. An admin-edited `notification_template` row (see

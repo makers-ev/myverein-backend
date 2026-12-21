@@ -9,6 +9,7 @@ import { enqueue } from "../jobs/queue.js";
 import type { JobContext } from "../jobs/registry.js";
 import { logger } from "../logger.js";
 import { optedOutDeliveryIds, withdrawnAnnouncementIds } from "./guards.js";
+import { incCounter } from "../metrics.js";
 import type { MailLanguage } from "./i18n.js";
 import { PUSH_RECEIPTS_JOB_TYPE, type DeliveryContent } from "./types.js";
 
@@ -316,6 +317,7 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
     await disableTokens(dead);
     const now = new Date();
     for (const [deliveryId, o] of outcome) {
+      incCounter("app_push_total", { result: o.ok > 0 ? "sent" : "failed" });
       await db
         .update(messageDeliveries)
         .set(o.ok > 0 ? { status: "sent", sentAt: now, attempts: job.attempt, errorCode: null } : { status: "failed", attempts: job.attempt, errorCode: o.error ?? "push_error" })

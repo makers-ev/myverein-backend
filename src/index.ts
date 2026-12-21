@@ -10,6 +10,8 @@ import { AppError, NotFoundError, toAppError } from "./lib/errors.js";
 import { logger } from "./lib/logger.js";
 import { registerAllJobs, startJobWorker, workerEnabled } from "./lib/jobs/index.js";
 import { startMediaSweeper } from "./lib/media.js";
+import { startMetricsServer } from "./metrics-server.js";
+import { metrics } from "./middleware/metrics.js";
 import { type LoggerEnv, requestId } from "./middleware/request-id.js";
 import { adminBetaRequestRoutes } from "./routes/admin-beta-requests.js";
 import { publicBetaRequestRoutes } from "./routes/public-beta-requests.js";
@@ -88,6 +90,7 @@ import { trustedOrigins } from "./lib/trusted-origins.js";
 const app = new Hono<LoggerEnv>();
 
 app.use("*", requestId);
+app.use("*", metrics);
 
 // JSON API with no HTML to protect -- CSP is deliberately skipped, the
 // nonce-CSP proxy pattern in the website template is overkill/wrong here.
@@ -231,6 +234,9 @@ const stopMediaSweeper = startMediaSweeper();
 registerAllJobs();
 const jobWorker = workerEnabled() ? startJobWorker() : null;
 
+// Opt-in, cluster-internal Prometheus listener (only when METRICS_PORT is set; never on the app port).
+const metricsServer = startMetricsServer((p) => logger.info(`Metrics listener on 0.0.0.0:${p}`));
+
 const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   logger.info(`Server is running on http://${hostname}:${info.port}`);
 });
@@ -238,6 +244,7 @@ const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
 async function shutdown(signal: string) {
   logger.info(`[shutdown] received ${signal}, closing server`);
   stopMediaSweeper();
+  metricsServer?.close();
   server.close(async () => {
     await jobWorker?.stop();
     await closeDatabase();

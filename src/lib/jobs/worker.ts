@@ -6,6 +6,7 @@ import { and, asc, eq, inArray, lte, or, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { jobs, type JobRow } from "../../db/schema/jobs.js";
 import { logger } from "../logger.js";
+import { recordJobRun } from "../metrics.js";
 import { enqueueRecurring } from "./queue.js";
 import { defaultRegistry, type JobRegistry } from "./registry.js";
 
@@ -213,8 +214,10 @@ export class JobWorker {
     try {
       if (!handler) throw new Error("no handler registered");
       await handler({ id: job.id, type: job.type, payload: job.payload, attempt: job.attempts, maxAttempts: job.maxAttempts });
+      recordJobRun(job.type, "success");
       await this.complete(job);
     } catch (err) {
+      recordJobRun(job.type, "failure");
       await this.fail(job, err);
     } finally {
       clearInterval(renew);

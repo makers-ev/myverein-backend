@@ -19,6 +19,7 @@ import { buildMediaUrl, buildPublicMediaUrl } from "./media-url.js";
 import { checkStorageThresholds, effectiveQuotaBytes, platformQuotaBytes, usedBytes } from "./media-quota.js";
 import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, putObject, sanitizeFilename, writeObject } from "./storage.js";
 import { writeAudit } from "./audit.js";
+import { incCounter } from "./metrics.js";
 
 /**
  * Central media security layer (Wave 7 B18). THE only module that touches stored user files: every upload, URL and
@@ -199,6 +200,7 @@ export async function storeUpload(input: StoreUploadInput): Promise<MediaFileRow
     const row = input.executor ? await insert(input.executor) : await db.transaction(insert);
     // 80 / 100 % notices; with the caller's transaction still open the numbers are not final, so the caller does it after its commit.
     if (!input.executor && input.clubId) await checkStorageThresholds(input.clubId);
+    incCounter("app_media_uploads_total");
     return row;
   } catch (err) {
     await discardStoredFile(key);

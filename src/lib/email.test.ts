@@ -133,3 +133,26 @@ describe("sendEmail", () => {
     expect(resendSendMock).toHaveBeenCalledWith(expect.objectContaining({ from: '"Verein" <noreply@example.com>', replyTo: "r@x.test", headers }));
   });
 });
+
+describe("sendEmail metrics", () => {
+  it("counts sent and failed mails", async () => {
+    process.env = { ...originalEnv };
+    delete process.env.RESEND_API_KEY;
+    process.env.SMTP_HOST = "smtp.example.com";
+    process.env.EMAIL_FROM = "noreply@example.com";
+    sendMailMock.mockClear();
+    vi.resetModules();
+    const { sendEmail } = await import("./email.js");
+    const { registry } = await import("./metrics.js");
+    const count = async (result: string) => {
+      const m = await registry.getSingleMetric("app_emails_total")!.get();
+      return m.values.find((v) => v.labels.result === result)?.value ?? 0;
+    };
+    await sendEmail({ to: "a@b.com", subject: "s", html: "<p>x</p>" });
+    expect(await count("sent")).toBe(1);
+    sendMailMock.mockRejectedValueOnce(new Error("boom"));
+    await expect(sendEmail({ to: "a@b.com", subject: "s", html: "<p>x</p>" })).rejects.toThrow("boom");
+    expect(await count("failed")).toBe(1);
+    expect(await count("sent")).toBe(1);
+  });
+});

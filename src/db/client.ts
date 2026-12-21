@@ -4,6 +4,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 
 import * as authSchema from "../auth/auth-schema.js";
 import { logger } from "../lib/logger.js";
+import { registerDbPoolMetrics } from "../lib/metrics.js";
 import * as absencesSchema from "./schema/absences.js";
 import * as assemblySchema from "./schema/assembly.js";
 import * as auditLogSchema from "./schema/audit-log.js";
@@ -71,6 +72,8 @@ export const pool = new Pool({
   idleTimeoutMillis: Number(process.env.DB_POOL_IDLE_TIMEOUT_MS ?? 30_000),
   connectionTimeoutMillis: Number(process.env.DB_POOL_CONNECTION_TIMEOUT_MS ?? 5_000),
 });
+
+registerDbPoolMetrics(pool);
 
 pool.on("error", (err) => {
   // A backend connection that is idle in the pool errored out. Log and let

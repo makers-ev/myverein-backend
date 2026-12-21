@@ -3,6 +3,7 @@ import "dotenv/config";
 import { closeDatabase } from "./db/client.js";
 import { registerAllJobs, startJobWorker } from "./lib/jobs/index.js";
 import { logger } from "./lib/logger.js";
+import { startMetricsServer } from "./metrics-server.js";
 
 /**
  * Stand-alone worker entry (`node dist/worker.js`) for deployments that run the API with `WORKER_ENABLED=false`.
@@ -10,9 +11,12 @@ import { logger } from "./lib/logger.js";
  */
 registerAllJobs();
 const worker = startJobWorker();
+// Opt-in Prometheus listener for this process (own METRICS_PORT; job run metrics live here when the API runs WORKER_ENABLED=false).
+const metricsServer = startMetricsServer((p) => logger.info(`Metrics listener on 0.0.0.0:${p}`));
 
 async function shutdown(signal: string) {
   logger.info(`[shutdown] received ${signal}, stopping worker`);
+  metricsServer?.close();
   await worker.stop();
   await closeDatabase();
   process.exit(0);

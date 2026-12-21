@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it } from "vitest";
 
 import { db } from "../../db/client.js";
 import { jobs } from "../../db/schema/jobs.js";
+import { registry as metricsRegistry } from "../metrics.js";
 import { bucketDedupeKey, enqueue, enqueueRecurring } from "./queue.js";
 import { JobRegistry } from "./registry.js";
 import { backoffDelayMs, getWorkerHeartbeat, JobWorker } from "./worker.js";
@@ -77,6 +78,25 @@ describe("recurring helper", () => {
 });
 
 describe("worker", () => {
+  it("counts handler runs per job type and stamps the last success", async () => {
+    const ok = `${P}-metric-ok`;
+    const bad = `${P}-metric-bad`;
+    const registry = new JobRegistry();
+    registry.registerJob(ok, async () => undefined);
+    registry.registerJob(bad, async () => {
+      throw new Error("nope");
+    });
+    await enqueue({ type: ok });
+    await enqueue({ type: bad, maxAttempts: 1 });
+    await worker(registry).drain();
+    const runs = await metricsRegistry.getSingleMetricAsString("app_job_runs_total");
+    expect(runs).toContain(`app_job_runs_total{type="${ok}",result="success"} 1`);
+    expect(runs).toContain(`app_job_runs_total{type="${bad}",result="failure"} 1`);
+    const last = await metricsRegistry.getSingleMetricAsString("app_job_last_success_timestamp_seconds");
+    expect(last).toContain(`type="${ok}"`);
+    expect(last).not.toContain(`type="${bad}"`);
+  });
+
   it("processes every job exactly once with two parallel workers", async () => {
     const type = `${P}-parallel`;
     const registry = new JobRegistry();
