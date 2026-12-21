@@ -108,15 +108,17 @@ function auditRows(auth: boolean) {
  * Requests for beta access hold name and address of people who are not (yet) users. Open (`pending`, counted from the request) and
  * declined ones (from the decision) are deleted after `days`. An accepted request is deleted as a whole after `days` from the
  * decision: the account is the outcome and keeps living on its own (`user_id` is only a pointer), so nothing is anonymised and the
- * unique index on open requests is never at stake. A stale `accepting` claim older than `days` counts as open (a normal one is repaired after 10 minutes, long before).
+ * unique index on open requests is never at stake. A stale `accepting` claim counts from its claim time (`decided_at`); an accepted request with a mail problem waits for the long period too.
  */
 function betaRequestsOld(kind: "open" | "accepted") {
   return async (ctx: CategoryContext): Promise<CategoryResult> => {
     const cutoff = cutoffTime(ctx);
+    const decided = sql`coalesce(${betaRequests.decidedAt}, ${betaRequests.createdAt})`;
     const condition =
       kind === "accepted"
-        ? and(eq(betaRequests.status, "accepted"), lt(sql`coalesce(${betaRequests.decidedAt}, ${betaRequests.createdAt})`, cutoff))
-        : sql`((${betaRequests.status} IN ('pending', 'accepting') AND ${betaRequests.createdAt} < ${cutoff}) OR (${betaRequests.status} = 'declined' AND coalesce(${betaRequests.decidedAt}, ${betaRequests.createdAt}) < ${cutoff}))`;
+        ? // Accepted with a mail problem (`mail_error`) is still open work for the admin ("send again"): the long period applies.
+          and(eq(betaRequests.status, "accepted"), sql`${betaRequests.mailError} IS NULL`, lt(decided, cutoff))
+        : sql`((${betaRequests.status} = 'pending' AND ${betaRequests.createdAt} < ${cutoff}) OR (${betaRequests.status} = 'accepting' AND ${decided} < ${cutoff}) OR (${betaRequests.status} = 'declined' AND ${decided} < ${cutoff}) OR (${betaRequests.status} = 'accepted' AND ${betaRequests.mailError} IS NOT NULL AND ${decided} < ${cutoff}))`;
     if (ctx.dryRun) {
       const [row] = await db.select({ n: sql<number>`count(*)::int` }).from(betaRequests).where(condition);
       return { scanned: row?.n ?? 0, affected: 0 };

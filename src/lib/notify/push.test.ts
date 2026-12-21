@@ -8,6 +8,7 @@ import { db } from "../../db/client.js";
 import { messageDeliveries, notificationPreferences, pushTokens } from "../../db/schema/communication.js";
 import { jobs } from "../../db/schema/jobs.js";
 import { handlePushDelivery, handlePushReceipts, notify, setMailSender, setPushFetch, type PushFetch } from "./index.js";
+import { registry as metricsRegistry } from "../metrics.js";
 import { PUSH_JOB_TYPE, PUSH_RECEIPTS_JOB_TYPE } from "./types.js";
 
 /** Wave 9 B8: push channel via a fetch test double (no network, no SDK). */
@@ -190,7 +191,10 @@ describe("push channel (B8)", () => {
     respond = () => new Error("429");
     await expect(handlePushDelivery(ctx(PUSH_JOB_TYPE, { deliveryIds: rows.map((r) => r.id) }, 1, 3))).rejects.toThrow("push delivery failed");
     expect((await pushRows(eventKey))[0]!.status).toBe("queued");
+    const count = async () => Number(/app_push_total\{result="failed"\} (\d+)/.exec(await metricsRegistry.getSingleMetricAsString("app_push_total"))?.[1] ?? 0);
+    const before = await count();
     await handlePushDelivery(ctx(PUSH_JOB_TYPE, { deliveryIds: rows.map((r) => r.id) }, 3, 3));
     expect((await pushRows(eventKey))[0]).toMatchObject({ status: "failed", errorCode: "push_failed" });
+    expect((await count()) - before).toBe(rows.length);
   });
 });

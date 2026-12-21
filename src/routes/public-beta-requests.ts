@@ -7,8 +7,9 @@ import { z } from "zod";
 import { user } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { betaRequests } from "../db/schema/beta-requests.js";
-import { isUniqueViolation, ValidationError } from "../lib/errors.js";
+import { InternalError, isUniqueViolation, TooManyRequestsError, ValidationError } from "../lib/errors.js";
 import { logger } from "../lib/logger.js";
+import { recordBetaRequest } from "../lib/metrics.js";
 import { publicCaller, publicTrustedLimit } from "../lib/public-profile.js";
 import { DAY_MS, enforceLimit, envInt, HOUR_MS } from "../lib/rate-limits.js";
 import { cleanText } from "../lib/text-policy.js";
@@ -36,13 +37,27 @@ const bodySchema = z.object({
   referral: z.union([cleanText(z.string().trim().max(300), true), z.null()]).optional(),
 });
 
+/** `enforceLimit` that counts a refusal as `rate_limited` (any other error passes through untouched). */
+async function limit(spec: Parameters<typeof enforceLimit>[0]): Promise<void> {
+  try {
+    await enforceLimit(spec);
+  } catch (err) {
+    if (err instanceof TooManyRequestsError) recordBetaRequest("rate_limited");
+    throw err;
+  }
+}
+
 async function readJson(c: Context): Promise<unknown> {
   const text = await c.req.text();
-  if (text.length > 16 * 1024) throw new ValidationError("Request body too large");
+  if (text.length > 16 * 1024) {
+    recordBetaRequest("invalid");
+    throw new ValidationError("Request body too large");
+  }
   if (text.trim() === "") return {};
   try {
     return JSON.parse(text);
   } catch {
+    recordBetaRequest("invalid");
     throw new ValidationError("Invalid JSON body");
   }
 }
@@ -51,28 +66,42 @@ publicBetaRequestRoutes.post("/beta-requests", async (c) => {
   c.header("Cache-Control", "no-store");
   c.header("X-Robots-Tag", "noindex, nofollow");
   const caller = publicCaller(c);
-  await enforceLimit({ bucket: "public_beta.ip", subject: caller.subject, windowMs: HOUR_MS, max: caller.subject === "trusted-server" ? publicTrustedLimit() : ipLimit() });
+  await limit({ bucket: "public_beta.ip", subject: caller.subject, windowMs: HOUR_MS, max: caller.subject === "trusted-server" ? publicTrustedLimit() : ipLimit() });
   const raw = await readJson(c);
   const honeypot = typeof raw === "object" && raw !== null ? (raw as { honeypot?: unknown }).honeypot : undefined;
   // A bot filled the invisible field: the same answer as a real request, nothing happens.
-  if (typeof honeypot === "string" && honeypot.trim() !== "") return c.json({ data: { status: "received" } }, 202);
+  if (typeof honeypot === "string" && honeypot.trim() !== "") {
+    recordBetaRequest("honeypot");
+    return c.json({ data: { status: "received" } }, 202);
+  }
   const parsed = bodySchema.safeParse(raw);
-  if (!parsed.success) throw new ValidationError("Invalid request body", { details: parsed.error.issues });
+  if (!parsed.success) {
+    recordBetaRequest("invalid");
+    throw new ValidationError("Invalid request body", { details: parsed.error.issues });
+  }
   const body = parsed.data;
-  await enforceLimit({ bucket: "public_beta.email", subject: emailSubject(body.email), windowMs: DAY_MS, max: emailLimit() });
+  await limit({ bucket: "public_beta.email", subject: emailSubject(body.email), windowMs: DAY_MS, max: emailLimit() });
   const [existing] = await db.select({ id: user.id }).from(user).where(eq(user.email, body.email)).limit(1);
+  if (existing) recordBetaRequest("existing_account");
   if (!existing) {
     const [today] = await db.select({ n: count() }).from(betaRequests).where(gt(betaRequests.createdAt, new Date(Date.now() - DAY_MS)));
     if ((today?.n ?? 0) >= globalLimit()) {
       // Flood protection: same answer, nothing stored. Counts only, no personal data.
       logger.warn({ limit: globalLimit(), last24h: today?.n }, "[beta-request] daily intake limit reached, request dropped");
+      recordBetaRequest("daily_cap");
       return c.json({ data: { status: "received" } }, 202);
     }
     try {
       await db.insert(betaRequests).values({ name: body.name, email: body.email, referral: body.referral || null });
+      recordBetaRequest("received");
     } catch (err) {
       // An open request of this address exists already (partial unique index): same answer, no second row.
-      if (!isUniqueViolation(err)) throw err;
+      if (isUniqueViolation(err)) recordBetaRequest("duplicate");
+      else {
+        // No `cause`: database error texts carry the parameters (name, address).
+        logger.error({ errName: (err as Error)?.name }, "[beta-request] could not store a request");
+        throw new InternalError("The request could not be stored");
+      }
     }
   }
   return c.json({ data: { status: "received" } }, 202);

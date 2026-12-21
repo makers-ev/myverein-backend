@@ -10,6 +10,7 @@ import { mailTransportConfigured, sendEmail } from "./email.js";
 import { ConflictError, InternalError, NotFoundError, ServiceUnavailableError } from "./errors.js";
 import { writeAudit } from "./audit.js";
 import { logger } from "./logger.js";
+import { recordBetaDecision } from "./metrics.js";
 import { isUuid } from "./club-registrations.js";
 
 /**
@@ -22,6 +23,8 @@ import { isUuid } from "./club-registrations.js";
 export const STALE_CLAIM_MS = 10 * 60_000;
 /** Minimum gap between two credential mails of one request. */
 export const RESEND_COOLDOWN_MS = 60_000;
+/** Without a credentials mail the credential row's own `updated_at` may trail its `created_at` by a moment. */
+const PASSWORD_CHANGE_TOLERANCE_MS = 5_000;
 
 export const OPEN_STATUSES = ["pending", "accepting"] as const;
 export type BetaListStatus = "pending" | "accepted" | "declined" | "all";
@@ -98,8 +101,14 @@ const mailNotConfigured = () => new ServiceUnavailableError("Mail sending is not
 const accountExistsError = () => new ConflictError("An account with this address already exists", { details: { code: "account_exists" } });
 
 const accountIdOf = async (email: string): Promise<string | null> => {
-  const [row] = await db.select({ id: user.id }).from(user).where(eq(user.email, email)).limit(1);
-  return row?.id ?? null;
+  try {
+    const [row] = await db.select({ id: user.id }).from(user).where(eq(user.email, email)).limit(1);
+    return row?.id ?? null;
+  } catch (err) {
+    // No `cause`: the database error text carries the query parameters (the address).
+    logger.error({ errName: (err as Error)?.name }, "[beta-request] account lookup failed");
+    throw new InternalError("The account lookup failed");
+  }
 };
 
 /** Puts a claimed request back to `pending` (no remains of a failed attempt). */
@@ -173,15 +182,19 @@ export async function acceptBetaRequest(rawId: string, adminId: string): Promise
   const sent = await deliver(id, claimed.email, buildCredentialsMail({ name: claimed.name, password }), true);
   const now = new Date();
   try {
-    await db
+    const done = await db
       .update(betaRequests)
       .set({ status: "accepted", decidedAt: now, decidedBy: adminId, credentialsSentAt: sent.sent ? now : null, mailError: sent.sent ? null : sent.code })
-      .where(eq(betaRequests.id, id));
+      .where(and(eq(betaRequests.id, id), eq(betaRequests.status, "accepting")))
+      .returning({ id: betaRequests.id });
+    // The row vanished or was changed meanwhile (retention, manual edit): account and mail exist, the record does not say so.
+    if (done.length === 0) throw new Error("claim_lost");
   } catch (err) {
     // The row stays `accepting` with its account: the stale-claim repair turns it into `accepted` (mail_error unknown).
     logger.error({ requestId: id, errName: (err as Error)?.name }, "[beta-request] could not record the acceptance");
     throw err;
   }
+  recordBetaDecision("accepted");
   await writeAudit(db, { eventType: "beta_request.accepted", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, status: "accepted", userId, mailSent: sent.sent } });
   return { status: "accepted", mailSent: sent.sent, userId };
 }
@@ -193,6 +206,7 @@ export async function declineBetaRequest(rawId: string, adminId: string, sendMai
     await findRequest(id);
     throw notPending();
   }
+  recordBetaDecision("declined");
   let mailSent = false;
   if (sendMail) {
     const sent = await deliver(id, declined.email, buildDeclineMail({ name: declined.name }), false);
@@ -217,12 +231,16 @@ export async function resendBetaCredentials(rawId: string, adminId: string): Pro
   const [target] = await db.select({ id: user.id, name: user.name, email: user.email }).from(user).where(eq(user.id, row.userId));
   if (!target) throw notAccepted();
   const lastSent = row.credentialsSentAt;
-  if (lastSent) {
-    if (Date.now() - lastSent.getTime() < RESEND_COOLDOWN_MS) throw new ConflictError("Credentials were sent a moment ago", { details: { code: "beta_request_resend_cooldown", retryAfterSeconds: Math.ceil((RESEND_COOLDOWN_MS - (Date.now() - lastSent.getTime())) / 1000) } });
-    // The person already uses the account: do not replace a password they may have changed ("Passwort vergessen" is the way).
-    const [active] = await db.select({ id: session.id }).from(session).where(and(eq(session.userId, target.id), gt(session.createdAt, lastSent))).limit(1);
-    if (active) throw new ConflictError("The account was used since the credentials were sent", { details: { code: "beta_request_account_active" } });
+  const [credential] = await db.select({ id: account.id, createdAt: account.createdAt, updatedAt: account.updatedAt }).from(account).where(and(eq(account.userId, target.id), eq(account.providerId, "credential"))).limit(1);
+  if (lastSent && Date.now() - lastSent.getTime() < RESEND_COOLDOWN_MS) {
+    throw new ConflictError("Credentials were sent a moment ago", { details: { code: "beta_request_resend_cooldown", retryAfterSeconds: Math.ceil((RESEND_COOLDOWN_MS - (Date.now() - lastSent.getTime())) / 1000) } });
   }
+  // The person may already use the account (also after a failed or unknown mail: they could have the password from elsewhere).
+  const since = lastSent ?? row.decidedAt ?? row.createdAt;
+  const [active] = await db.select({ id: session.id }).from(session).where(and(eq(session.userId, target.id), gt(session.createdAt, since))).limit(1);
+  // ... or changed the password since (own change, reset): the credential row is touched after the last credentials mail.
+  const passwordChanged = !!credential && credential.updatedAt.getTime() > (lastSent ?? credential.createdAt).getTime() + (lastSent ? 0 : PASSWORD_CHANGE_TOLERANCE_MS);
+  if (active || passwordChanged) throw new ConflictError("The account was used since the credentials were sent", { details: { code: "beta_request_account_active" } });
   const claimAt = new Date();
   const [claimed] = await db
     .update(betaRequests)
@@ -242,14 +260,17 @@ export async function resendBetaCredentials(rawId: string, adminId: string): Pro
     return { mailSent: false };
   }
   try {
-    await ctx.internalAdapter.updatePassword(target.id, hash);
+    // `updatePassword` is an update-many: with no credential row (crash between user and account insert) it would do nothing.
+    if (credential) await ctx.internalAdapter.updatePassword(target.id, hash);
+    else await ctx.internalAdapter.linkAccount({ userId: target.id, providerId: "credential", accountId: target.id, password: hash });
     await ctx.internalAdapter.deleteUserSessions(target.id);
   } catch (err) {
     logger.error({ requestId: id, errName: (err as Error)?.name }, "[beta-request] mail sent but the new password could not be set");
     await restore("password_not_set").catch(() => undefined);
     throw new InternalError("The new password could not be set");
   }
-  await db.update(betaRequests).set({ mailError: null }).where(eq(betaRequests.id, id));
+  // Stamped again after the password change, so the own change of the credential row is not mistaken for the person's.
+  await db.update(betaRequests).set({ mailError: null, credentialsSentAt: new Date() }).where(eq(betaRequests.id, id));
   await writeAudit(db, { eventType: "beta_request.credentials_resent", subjectId: id, clubId: null, actorUserId: adminId, payload: { requestId: id, userId: target.id, mailSent: true } });
   return { mailSent: true };
 }
