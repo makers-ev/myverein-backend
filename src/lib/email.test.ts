@@ -15,7 +15,7 @@ vi.mock("resend", () => ({
 }));
 
 vi.mock("./logger.js", () => ({
-  logger: { info: vi.fn() },
+  logger: { info: vi.fn(), warn: vi.fn() },
 }));
 
 const originalEnv = { ...process.env };
@@ -131,5 +131,62 @@ describe("sendEmail", () => {
     sendEmail = await loadSendEmail();
     await sendEmail({ to: "a@b.com", subject: "s", html: "h", fromName: "Verein", replyTo: "r@x.test", headers });
     expect(resendSendMock).toHaveBeenCalledWith(expect.objectContaining({ from: '"Verein" <noreply@example.com>', replyTo: "r@x.test", headers }));
+  });
+});
+
+describe("sendEmail metrics", () => {
+  it("counts sent and failed mails", async () => {
+    process.env = { ...originalEnv };
+    delete process.env.RESEND_API_KEY;
+    process.env.SMTP_HOST = "smtp.example.com";
+    process.env.EMAIL_FROM = "noreply@example.com";
+    sendMailMock.mockClear();
+    vi.resetModules();
+    const { sendEmail } = await import("./email.js");
+    const { registry } = await import("./metrics.js");
+    const count = async (result: string) => {
+      const m = await registry.getSingleMetric("app_mail_sent_total")!.get();
+      return m.values.find((v) => v.labels.result === result)?.value ?? 0;
+    };
+    await sendEmail({ to: "a@b.com", subject: "s", html: "<p>x</p>" });
+    expect(await count("sent")).toBe(1);
+    sendMailMock.mockRejectedValueOnce(new Error("boom"));
+    await expect(sendEmail({ to: "a@b.com", subject: "s", html: "<p>x</p>" })).rejects.toThrow("boom");
+    expect(await count("failed")).toBe(1);
+    expect(await count("sent")).toBe(1);
+  });
+
+  it("counts a Resend {error} as failed and a sensitive one throws", async () => {
+    process.env = { ...originalEnv };
+    delete process.env.SMTP_HOST;
+    process.env.RESEND_API_KEY = "re_test";
+    process.env.EMAIL_FROM = "noreply@example.com";
+    resendSendMock.mockResolvedValue({ data: null, error: { name: "validation_error", message: "x" } });
+    vi.resetModules();
+    const { sendEmail } = await import("./email.js");
+    const { registry } = await import("./metrics.js");
+    const count = async (result: string) => (await registry.getSingleMetric("app_mail_sent_total")!.get()).values.find((v) => v.labels.result === result)?.value ?? 0;
+    await sendEmail({ to: "a@b.com", subject: "s", html: "h" });
+    expect(await count("failed")).toBe(1);
+    await expect(sendEmail({ to: "a@b.com", subject: "s", html: "h", sensitive: true })).rejects.toThrow("send_failed");
+    expect(await count("failed")).toBe(2);
+    expect(await count("sent")).toBe(0);
+    resendSendMock.mockResolvedValue(undefined);
+  });
+
+  it("counts the dev fallback as skipped and an unconfigured sensitive mail as nothing", async () => {
+    process.env = { ...originalEnv };
+    delete process.env.SMTP_HOST;
+    delete process.env.RESEND_API_KEY;
+    process.env.EMAIL_FROM = "noreply@example.com";
+    vi.resetModules();
+    const { sendEmail } = await import("./email.js");
+    const { registry } = await import("./metrics.js");
+    const count = async (result: string) => (await registry.getSingleMetric("app_mail_sent_total")!.get()).values.find((v) => v.labels.result === result)?.value ?? 0;
+    await sendEmail({ to: "a@b.com", subject: "s", html: "h" });
+    expect(await count("skipped")).toBe(1);
+    await expect(sendEmail({ to: "a@b.com", subject: "s", html: "h", sensitive: true })).rejects.toThrow("mail_not_configured");
+    expect(await count("skipped")).toBe(1);
+    expect(await count("failed")).toBe(0);
   });
 });

@@ -6,6 +6,7 @@ import { and, asc, eq, inArray, lte, or, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { jobs, type JobRow } from "../../db/schema/jobs.js";
 import { logger } from "../logger.js";
+import { recordJobRun } from "../metrics.js";
 import { enqueueRecurring } from "./queue.js";
 import { defaultRegistry, type JobRegistry } from "./registry.js";
 
@@ -210,11 +211,15 @@ export class JobWorker {
     const handler = this.registry.getHandler(job.type);
     const renew = setInterval(() => void this.renewLease(job.id).catch(() => undefined), Math.max(1000, Math.floor(this.leaseMs / 3)));
     renew.unref?.();
+    let completed = false;
     try {
       if (!handler) throw new Error("no handler registered");
       await handler({ id: job.id, type: job.type, payload: job.payload, attempt: job.attempts, maxAttempts: job.maxAttempts });
       await this.complete(job);
+      completed = true;
+      recordJobRun(job.type, "success");
     } catch (err) {
+      if (!completed) recordJobRun(job.type, "failure");
       await this.fail(job, err);
     } finally {
       clearInterval(renew);
