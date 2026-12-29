@@ -8,8 +8,11 @@ import { user } from "../auth/auth-schema.js";
 import { closeDatabase, db } from "../db/client.js";
 import { auditLog } from "../db/schema/audit-log.js";
 import { clubDeletionEvents, clubDeletionProposals, clubDeletionRequests } from "../db/schema/club-deletion.js";
+import { messageDeliveries } from "../db/schema/communication.js";
 import { jobs } from "../db/schema/jobs.js";
 import { cancelClubDeletion, requestClubDeletion } from "../lib/club-deletion.js";
+import { cancelDeletionByPlatform } from "../lib/club-deletion-admin.js";
+import { deletionWorker } from "../lib/club-deletion-test-support.js";
 import { runClubDeletionSweep } from "../lib/club-deletion-sweep.js";
 import { adminClubDeletionRoutes } from "./admin-club-deletions.js";
 import { clubDeletionRoutes } from "./club-deletion.js";
@@ -38,6 +41,7 @@ describe("admin club deletions (Wave 18 B7)", () => {
   let other: Awaited<ReturnType<typeof createClub>>;
   let admin1: Account;
   let admin2: Account;
+  let admin3: Account;
   const tidy: string[] = [];
 
   const open = async (clubId: string) => (await db.select().from(clubDeletionRequests).where(and(eq(clubDeletionRequests.clubId, clubId), inArray(clubDeletionRequests.status, ["requested", "on_hold", "deleting"]))))[0];
@@ -53,7 +57,8 @@ describe("admin club deletions (Wave 18 B7)", () => {
     other = await createClub("deladm-other", suffix);
     admin1 = await signUpAndVerify(`deladm-1-${suffix}@example.com`, "Admin Eins");
     admin2 = await signUpAndVerify(`deladm-2-${suffix}@example.com`, "Admin Zwei");
-    await db.update(user).set({ role: "admin" }).where(inArray(user.id, [admin1.userId, admin2.userId]));
+    admin3 = await signUpAndVerify(`deladm-3-${suffix}@example.com`, "Admin Drei");
+    await db.update(user).set({ role: "admin" }).where(inArray(user.id, [admin1.userId, admin2.userId, admin3.userId]));
     // Sessions carry the role from the session lookup, sign in again is not needed: the guard reads the user row.
   }, 60_000);
 
@@ -62,7 +67,7 @@ describe("admin club deletions (Wave 18 B7)", () => {
     await db.delete(jobs).where(like(jobs.dedupeKey, `%${suffix}%`));
     for (const id of tidy) await db.delete(jobs).where(like(jobs.dedupeKey, `%${id}%`));
     await db.delete(auditLog).where(inArray(auditLog.eventType, ["admin.club_deletion_propose", "admin.club_deletion_confirm", "admin.club_deletion_expedite", "admin.club_deletion_hold", "admin.club_deletion_unhold", "admin.club_deletion_cancel", "admin.club_deletion_reject"]));
-    await dropClubs([club.clubId, other.clubId], [...club.userIds, ...other.userIds, admin1.userId, admin2.userId]);
+    await dropClubs([club.clubId, other.clubId], [...club.userIds, ...other.userIds, admin1.userId, admin2.userId, admin3.userId]);
     await closeDatabase();
   });
 
@@ -163,9 +168,10 @@ describe("admin club deletions (Wave 18 B7)", () => {
       const late = await call(admin2, `/admin/club-deletions/proposals/${p2.id}/confirm`, { method: "POST" });
       expect(late.status).toBe(409);
       expect((await json(late)).error.details.code).toBe("proposal_expired");
-      expect((await runClubDeletionSweep()).proposalsExpired).toBeGreaterThanOrEqual(1);
+      await runClubDeletionSweep();
       const [row] = await db.select().from(clubDeletionProposals).where(eq(clubDeletionProposals.id, p2.id));
-      expect(row!.status).toBe("expired");
+      expect(row).toMatchObject({ status: "expired", reason: null });
+      expect((await db.select().from(clubDeletionProposals).where(eq(clubDeletionProposals.id, p1.id)))[0]).toMatchObject({ status: "rejected", reason: null });
       expect(await open(club.clubId)).toBeUndefined();
       // A club with an open request cannot be proposed again.
       await requestClubDeletion({ clubId: club.clubId, userId: club.founder.userId, reason: null });
@@ -215,12 +221,23 @@ describe("admin club deletions (Wave 18 B7)", () => {
       await db.update(clubDeletionRequests).set({ status: "requested", step: null, attempts: 0, lastError: null, snapshot: null, lockedUntil: null }).where(eq(clubDeletionRequests.id, requestId));
     });
 
-    it("expedites with a reason: the date is now, the job is queued, everything is recorded", async () => {
+    it("expedites with a reason: at the earliest in 48 hours, the members are told, everything is recorded", async () => {
+      // The release above left the date within the minimum notice: there is nothing to speed up.
+      expect((await json(await call(admin2, `/admin/club-deletions/${requestId}/expedite`, { method: "POST", body: { reason: REASON } }))).error.details.code).toBe("deletion_already_imminent");
+      await db.update(clubDeletionRequests).set({ scheduledFor: new Date(Date.now() + 20 * 86_400_000) }).where(eq(clubDeletionRequests.id, requestId));
       const res = await call(admin2, `/admin/club-deletions/${requestId}/expedite`, { method: "POST", body: { reason: REASON } });
       expect(res.status).toBe(202);
       const data = (await json(res)).data;
-      expect(new Date(data.scheduledFor).getTime()).toBeLessThanOrEqual(Date.now());
-      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${requestId}:%`))).toHaveLength(1);
+      const left = new Date(data.scheduledFor).getTime() - Date.now();
+      expect(left).toBeGreaterThan(47.9 * 3_600_000);
+      expect(left).toBeLessThanOrEqual(48 * 3_600_000);
+      // Nothing runs before the date; the members get the new date through the queue.
+      await runClubDeletionSweep();
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${requestId}:%`))).toHaveLength(0);
+      await deletionWorker(requestId).drain();
+      const told = await db.select().from(messageDeliveries).where(and(eq(messageDeliveries.refId, `${requestId}#${data.scheduledFor}`), eq(messageDeliveries.channel, "email")));
+      expect(told.map((d) => d.userId).sort()).toEqual([...club.userIds].sort());
+      expect(JSON.stringify(told[0]!.content)).toContain("Der Termin hat sich geändert");
       expect(data.events.at(-1)).toMatchObject({ action: "expedite", reason: REASON, actor: { userId: admin2.userId } });
       // Audit: ids only, no club id, no free text.
       const trail = await db.select().from(auditLog).where(and(eq(auditLog.subjectId, requestId), like(auditLog.eventType, "admin.club_deletion_%")));
@@ -240,7 +257,47 @@ describe("admin club deletions (Wave 18 B7)", () => {
       expect((await call(admin1, `/admin/club-deletions/${requestId}/cancel`, { method: "POST", body: { reason: "Auf Wunsch des Vereins" } })).status).toBe(200);
       await expect(cancelClubDeletion({ clubId: club.clubId, userId: club.founder.userId })).rejects.toMatchObject({ status: 404 });
       const detail = (await json(await call(admin1, `/admin/club-deletions/${requestId}`))).data;
-      expect(detail.events.map((e: { action: string }) => e.action)).toContain("cancel");
+      // Every earlier free text is forgotten with the cancel, only the reason of the cancel itself stays.
+      expect(detail.events.map((e: { action: string; reason: string | null }) => [e.action, e.reason])).toEqual([["hold", null], ["unhold", null], ["expedite", null], ["cancel", "Auf Wunsch des Vereins"]]);
+      const [row] = await db.select().from(clubDeletionRequests).where(eq(clubDeletionRequests.id, requestId));
+      expect(row).toMatchObject({ status: "cancelled", reason: null, snapshot: null, lockedUntil: null, lockToken: null });
+    });
+
+    it("the record of a platform cancel is atomic: when it cannot be written, the deletion is not cancelled either", async () => {
+      await reset();
+      const req = await requestClubDeletion({ clubId: club.clubId, userId: club.founder.userId, reason: "bleibt" });
+      // The actor does not exist: the foreign key of the event refuses the record.
+      await expect(cancelDeletionByPlatform(req.id, "gibt-es-nicht", REASON)).rejects.toThrow();
+      expect(await open(club.clubId)).toMatchObject({ id: req.id, status: "requested", reason: "bleibt" });
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_notify:${req.id}:cancelled%`))).toHaveLength(0);
+      expect(await db.select().from(auditLog).where(and(eq(auditLog.subjectId, req.id), like(auditLog.eventType, "%cancel")))).toHaveLength(0);
+    });
+
+    it("the admins who proposed or confirmed a deletion of the platform cannot shorten its notice, a third one can", async () => {
+      await reset();
+      const proposal = (await json(await call(admin1, "/admin/club-deletions", { method: "POST", body: { clubId: club.clubId, reason: REASON } }))).data;
+      const id = (await json(await call(admin2, `/admin/club-deletions/proposals/${proposal.id}/confirm`, { method: "POST" }))).data.request.id as string;
+      const expedite = (who: Account) => call(who, `/admin/club-deletions/${id}/expedite`, { method: "POST", body: { reason: REASON } });
+      for (const who of [admin1, admin2]) {
+        const res = await expedite(who);
+        expect(res.status).toBe(403);
+        expect((await json(res)).error.details.code).toBe("independent_admin_required");
+      }
+      // Neither does a detour over hold help.
+      expect((await call(admin1, `/admin/club-deletions/${id}/hold`, { method: "POST", body: { reason: REASON } })).status).toBe(200);
+      expect((await expedite(admin2)).status).toBe(403);
+      expect((await open(club.clubId))!.scheduledFor.getTime() - Date.now()).toBeGreaterThan(29 * 86_400_000);
+      const res = await expedite(admin3);
+      expect(res.status).toBe(202);
+      expect((await json(res)).data.status).toBe("requested");
+      // Once it is due, restarting a run that is stuck shortens nothing: everybody may.
+      await db.update(clubDeletionRequests).set({ scheduledFor: new Date(Date.now() - 1000), lastError: "step lock: Error" }).where(eq(clubDeletionRequests.id, id));
+      expect((await expedite(admin1)).status).toBe(202);
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${id}:%`))).toHaveLength(1);
+      // Done with it: nothing runs in this test.
+      await db.delete(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${id}:%`));
+      expect((await call(admin1, `/admin/club-deletions/${id}/cancel`, { method: "POST", body: { reason: REASON } })).status).toBe(200);
+      expect((await db.select().from(clubDeletionProposals).where(eq(clubDeletionProposals.id, proposal.id)))[0]!.reason).toBeNull();
     });
   });
 });

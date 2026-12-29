@@ -137,6 +137,26 @@ describe("club deletion and archive (Wave 18 B2, B3)", () => {
     });
   });
 
+  describe("impersonation", () => {
+    it("a platform admin who acts as the owner cannot request the deletion as the owner, even with the right password", async () => {
+      const admin = await signUp(`del-admin-${suffix}@example.com`, "Admin");
+      userIds.push(admin.userId);
+      await db.update(user).set({ role: "admin" }).where(eq(user.id, admin.userId));
+      const res = await auth.api.impersonateUser({ body: { userId: owner.userId }, headers: new Headers({ cookie: admin.cookie }), asResponse: true });
+      expect(res.status).toBe(200);
+      const cookie = res.headers.getSetCookie().map((c) => c.split(";")[0]!).findLast((c) => c.startsWith("better-auth.session_token=") && !c.endsWith("="))!;
+      expect((await call(cookie, clubId, "deletion")).status).toBe(200); // it is the owner's session
+      const refused = await call(cookie, clubId, "deletion", { method: "POST", body: requestBody() });
+      expect(refused.status).toBe(403);
+      expect((await json(refused)).error!.details!.code).toBe("impersonation_not_allowed");
+      expect(await db.select().from(clubDeletionRequests).where(eq(clubDeletionRequests.clubId, clubId))).toHaveLength(0);
+      // Taking back what the owner asked for stays possible.
+      expect((await call(owner.cookie, clubId, "deletion", { method: "POST", body: requestBody() })).status).toBe(201);
+      expect((await call(cookie, clubId, "deletion", { method: "DELETE" })).status).toBe(200);
+      await db.delete(auditLog).where(eq(auditLog.clubId, clubId)); // the next tests count the entries
+    });
+  });
+
   describe("preview", () => {
     it("is owner only (board member, member, guest 403; stranger 404; anonymous 401)", async () => {
       for (const account of [board, plain, guest]) {

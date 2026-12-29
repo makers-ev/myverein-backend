@@ -7,7 +7,7 @@ import { auth } from "../auth/auth.js";
 import { organization, user } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { ballots } from "../db/schema/assembly.js";
-import { clubDeletionRequests, type ClubDeletionRequestRow } from "../db/schema/club-deletion.js";
+import { clubDeletionEvents, clubDeletionProposals, clubDeletionRequests, type ClubDeletionRequestRow } from "../db/schema/club-deletion.js";
 import { clubExitRequests } from "../db/schema/club-exit-requests.js";
 import { clubMembers } from "../db/schema/club-members.js";
 import { documents } from "../db/schema/documents.js";
@@ -160,26 +160,42 @@ export async function requestClubDeletion(args: RequestArgs): Promise<ClubDeleti
   }
 }
 
-/** Cancels the request during the grace period (also an on-hold one). A running deletion (`deleting`) cannot be cancelled any more. */
-export async function cancelClubDeletion(args: { clubId: string; userId: string; now?: Date; byPlatform?: boolean }): Promise<ClubDeletionRequestRow> {
+/**
+ * Forgets the free texts around a deletion that is over (cancelled or done): the owner's reason, the reasons of the platform admins and
+ * the working snapshot. What stays is the log: ids, statuses and dates.
+ */
+export async function clearDeletionTexts(tx: Executor, scope: { requestId: string } | { clubId: string }): Promise<void> {
+  const requests = "requestId" in scope ? eq(clubDeletionRequests.id, scope.requestId) : eq(clubDeletionRequests.clubId, scope.clubId);
+  await tx.update(clubDeletionRequests).set({ reason: null, snapshot: null }).where(requests);
+  await tx.update(clubDeletionEvents).set({ reason: null }).where(inArray(clubDeletionEvents.requestId, tx.select({ id: clubDeletionRequests.id }).from(clubDeletionRequests).where(requests)));
+  await tx.update(clubDeletionProposals).set({ reason: null }).where("requestId" in scope ? eq(clubDeletionProposals.requestId, scope.requestId) : eq(clubDeletionProposals.clubId, scope.clubId));
+}
+
+/**
+ * Cancels the request during the grace period (also an on-hold one). A running deletion (`deleting`) cannot be cancelled any more.
+ * `platform`: the admin action, whose event and audit entry belong to the same transaction (never a cancel without its record).
+ */
+export async function cancelClubDeletion(args: { clubId: string; userId: string; now?: Date; platform?: { requestId: string; record: (tx: Executor) => Promise<void> } }): Promise<ClubDeletionRequestRow> {
   return db.transaction(async (tx) => {
     // A deletion the platform started (abuse, legal request) is not the owner's to take back; the platform cancels it itself (B7).
     const current = await openDeletionOf(args.clubId, tx);
-    if (current?.origin === "platform" && !args.byPlatform) throw new ForbiddenError("This deletion was started by the platform and can only be cancelled by it", { details: { code: "platform_deletion" } });
+    if (current?.origin === "platform" && !args.platform) throw new ForbiddenError("This deletion was started by the platform and can only be cancelled by it", { details: { code: "platform_deletion" } });
     const [row] = await tx
       .update(clubDeletionRequests)
-      .set({ status: "cancelled", cancelledAt: args.now ?? new Date() })
-      .where(and(eq(clubDeletionRequests.clubId, args.clubId), inArray(clubDeletionRequests.status, ["requested", "on_hold"])))
+      .set({ status: "cancelled", cancelledAt: args.now ?? new Date(), step: null, lastError: null, nextAttemptAt: null, lockedUntil: null, lockToken: null })
+      .where(and(eq(clubDeletionRequests.clubId, args.clubId), inArray(clubDeletionRequests.status, ["requested", "on_hold"]), ...(args.platform ? [eq(clubDeletionRequests.id, args.platform.requestId)] : [])))
       .returning();
     if (!row) {
       const open = await openDeletionOf(args.clubId, tx);
       if (open) throw new ConflictError("The deletion is already running and cannot be cancelled", { details: { code: "deletion_running" } });
       throw new NotFoundError("No deletion is requested for this club");
     }
+    await clearDeletionTexts(tx, { requestId: row.id });
+    await args.platform?.record(tx);
     // The members who were told about the deletion are told that it is off.
     await enqueueDeletionNotice(row.id, "cancelled", tx);
     await writeAudit(tx, { eventType: "club_deletion.cancel", subjectId: row.id, actorUserId: args.userId, clubId: args.clubId, payload: { clubId: args.clubId, requestId: row.id } });
-    return row;
+    return { ...row, reason: null, snapshot: null };
   });
 }
 

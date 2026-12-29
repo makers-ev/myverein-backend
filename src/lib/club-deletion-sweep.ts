@@ -70,7 +70,7 @@ export async function runClubDeletionSweep(now: Date = new Date()): Promise<Dele
   // 4. A proposal nobody confirmed in time.
   const expired = await db
     .update(clubDeletionProposals)
-    .set({ status: "expired", decidedAt: now })
+    .set({ status: "expired", decidedAt: now, reason: null })
     .where(and(eq(clubDeletionProposals.status, "pending"), lt(clubDeletionProposals.expiresAt, now)))
     .returning({ id: clubDeletionProposals.id });
   result.proposalsExpired = expired.length;

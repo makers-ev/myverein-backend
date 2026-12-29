@@ -7,7 +7,7 @@ import { db } from "../db/client.js";
 import { auditLog } from "../db/schema/audit-log.js";
 import { calendarFeedTokens } from "../db/schema/calendar-feed-tokens.js";
 import { clubArchiveExports } from "../db/schema/club-archive.js";
-import { clubDeletionRequests, deletedClubs, slugReservations, type ClubDeletionRequestRow, type DeletionSnapshot } from "../db/schema/club-deletion.js";
+import { clubDeletionProposals, clubDeletionRequests, deletedClubs, slugReservations, type ClubDeletionRequestRow, type DeletionSnapshot } from "../db/schema/club-deletion.js";
 import { clubMembers } from "../db/schema/club-members.js";
 import { pushTokens } from "../db/schema/communication.js";
 import { documentFolders, documents } from "../db/schema/documents.js";
@@ -16,7 +16,7 @@ import { jobs } from "../db/schema/jobs.js";
 import { mediaFiles } from "../db/schema/media-files.js";
 import { consentPurposes, consentRecords, consentTexts } from "../db/schema/privacy.js";
 import { writeAudit } from "./audit.js";
-import { sha256Hex } from "./club-deletion.js";
+import { clearDeletionTexts, sha256Hex } from "./club-deletion.js";
 import { CONFIRMATION_MAX_ATTEMPTS } from "./club-deletion-notify.js";
 import { stopClubJobs } from "./club-deletion-club-jobs.js";
 import { eraseRegistrations, registrationIdsOf } from "./club-deletion-registration.js";
@@ -274,6 +274,9 @@ async function stepFinalize(req: ClubDeletionRequestRow): Promise<void> {
       { type: "club_deletion_notify", payload: { requestId: req.id, kind: "confirmation", clubName: snap.clubName, ownerUserIds: snap.ownerUserIds, protocolId: tomb.id, deletedAt: now.toISOString() }, dedupeKey: `club_deletion_notify:${req.id}:confirmation`, maxAttempts: CONFIRMATION_MAX_ATTEMPTS },
       tx,
     );
+    // Free texts and snapshots of this and every earlier request of the club; a proposal that still waits is pointless now.
+    await tx.update(clubDeletionProposals).set({ status: "expired", decidedAt: now }).where(and(eq(clubDeletionProposals.clubId, req.clubId), eq(clubDeletionProposals.status, "pending")));
+    await clearDeletionTexts(tx, { clubId: req.clubId });
     await patchOwned(req, { status: "deleted", step: "finalize", executedAt: now, reason: null, snapshot: null, lastError: null, lockedUntil: null, lockToken: null, nextAttemptAt: null }, tx);
     await writeAudit(tx, { eventType: "club_deletion.execute", subjectId: req.id, clubId: null, actorUserId: null, payload: { requestId: req.id, memberCount: snap.memberCount, fileCount: snap.fileCount } });
   });

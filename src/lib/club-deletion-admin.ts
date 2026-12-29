@@ -21,16 +21,19 @@ import { ConflictError, ForbiddenError, isUniqueViolation, NotFoundError } from 
  * Platform side of the club deletion (Wave 18 B7). Only reachable through the platform-admin guard (`routes/admin-club-deletions.ts`).
  *
  *   list / detail   open and recent requests with step, attempts, last error and "stuck", plus the pending proposals
- *   expedite        run now instead of waiting for the date (legal request, Art. 17 GDPR); reason + audit
+ *   expedite        run earlier (legal request, Art. 17 GDPR), at the earliest in 48 hours and with a notice to the members; or restart a
+ *                   run that is stuck; reason + audit
  *   hold / unhold   stop and resume the countdown; reason + audit; unhold never moves the date closer than 2 days
  *   cancel          the only way to stop a deletion the PLATFORM started (the owner may not)
  *   propose         deletion without a request of the club (D3): reason + a SECOND admin must confirm (four eyes)
  *   confirm         the second admin creates the normal request (grace period, notices) from the proposal
  *
  * The reasons are internal free text (`club_deletion_events.reason`, `club_deletion_proposals.reason`), never sent to members and
- * never part of an audit payload (ids only).
+ * never part of an audit payload (ids only); they are cleared when the deletion is done, cancelled or the proposal is refused.
  */
 
+/** Minimum notice of an expedited deletion: the members can still export their data. */
+export const EXPEDITE_NOTICE_MS = 48 * 3_600_000;
 /** Hours a proposal waits for the second admin. */
 export const PROPOSAL_TTL_HOURS = 48;
 /** Days of history shown next to the open requests. */
@@ -146,9 +149,19 @@ export async function deletionDetail(id: string, now = new Date()) {
 
 // --- actions on a request -------------------------------------------------------------------------------------------------
 
+/** The admins who proposed or confirmed a deletion of the platform (accounts that are gone are not in it). */
+async function decidersOf(tx: Pick<typeof db, "select">, req: ClubDeletionRequestRow): Promise<Set<string | null>> {
+  const proposals = await tx.select({ by: clubDeletionProposals.proposedBy, decided: clubDeletionProposals.decidedBy }).from(clubDeletionProposals).where(eq(clubDeletionProposals.requestId, req.id));
+  const confirms = await tx.select({ by: clubDeletionEvents.actorUserId }).from(clubDeletionEvents).where(and(eq(clubDeletionEvents.requestId, req.id), eq(clubDeletionEvents.action, "confirm")));
+  return new Set([req.requestedBy, ...proposals.flatMap((p) => [p.by, p.decided]), ...confirms.map((e) => e.by)]);
+}
+
 /**
- * Run now instead of waiting for the date, or restart: a deletion that is due or already `deleting` but has no runner (its process was
- * killed, its job is dead) continues at once. Only a live runner answers `409 deletion_running`. `hold` waits for the release first.
+ * Two uses. (1) A deletion in its grace period (or on hold) runs earlier: never sooner than `EXPEDITE_NOTICE_MS` from now, the members
+ * are always told the new date, and for a deletion the platform started neither the proposer nor the confirming admin may do it
+ * (otherwise two people could undo the notice that four eyes granted). The sweeper starts it at the date. (2) Restart: a deletion that is
+ * due or already `deleting` but has no runner (its process was killed, its job is dead) continues at once. Only a live runner answers
+ * `409 deletion_running`.
  */
 export async function expediteDeletion(id: string, actorId: string, reason: string, now = new Date()): Promise<ClubDeletionRequestRow> {
   return db.transaction(async (tx) => {
@@ -157,9 +170,19 @@ export async function expediteDeletion(id: string, actorId: string, reason: stri
     if (!["requested", "on_hold", "deleting"].includes(current.status)) throw new ConflictError("The deletion is already finished", { details: { code: "deletion_not_open" } });
     const leased = current.lockedUntil !== null && current.lockedUntil.getTime() > now.getTime();
     if (leased) throw new ConflictError("The deletion is already running", { details: { code: "deletion_running" } });
-    const set = current.status === "deleting" ? { nextAttemptAt: null } : { status: "requested", scheduledFor: now, nextAttemptAt: null };
+    const restart = current.status === "deleting" || (current.status === "requested" && current.scheduledFor.getTime() <= now.getTime());
+    let set: Partial<typeof clubDeletionRequests.$inferInsert> = { nextAttemptAt: null };
+    if (!restart) {
+      if (current.origin === "platform" && (await decidersOf(tx, current)).has(actorId)) {
+        throw new ForbiddenError("An admin who did not propose or confirm the deletion has to expedite it", { details: { code: "independent_admin_required" } });
+      }
+      const earliest = new Date(now.getTime() + EXPEDITE_NOTICE_MS);
+      if (current.status === "requested" && current.scheduledFor.getTime() <= earliest.getTime()) throw new ConflictError("The deletion is already due within the minimum notice of 48 hours", { details: { code: "deletion_already_imminent" } });
+      set = { status: "requested", scheduledFor: earliest, nextAttemptAt: null };
+    }
     const [updated] = await tx.update(clubDeletionRequests).set(set).where(eq(clubDeletionRequests.id, id)).returning();
-    await ensureDeletionJob(id, { pull: true, tx });
+    if (restart) await ensureDeletionJob(id, { pull: true, tx });
+    else await enqueueDeletionNotice(id, "rescheduled", tx, `:${updated!.scheduledFor.toISOString()}:${now.getTime()}`);
     await recordEvent(tx, id, "expedite", actorId, reason);
     await writeAudit(tx, { eventType: "admin.club_deletion_expedite", subjectId: id, clubId: null, actorUserId: actorId, payload: { requestId: id } });
     return updated!;
@@ -202,13 +225,18 @@ export async function unholdDeletion(id: string, actorId: string, reason: string
 export async function cancelDeletionByPlatform(id: string, actorId: string, reason: string): Promise<ClubDeletionRequestRow> {
   const row = await loadRequest(id);
   if (row.status !== "requested" && row.status !== "on_hold") throw new ConflictError("The deletion is already running or finished", { details: { code: row.status === "deleting" ? "deletion_running" : "deletion_not_open" } });
-  const cancelled = await cancelClubDeletion({ clubId: row.clubId, userId: actorId, byPlatform: true });
-  if (cancelled.id !== id) throw new ConflictError("The deletion is already running or finished", { details: { code: "deletion_not_open" } });
-  await db.transaction(async (tx) => {
-    await recordEvent(tx, id, "cancel", actorId, reason);
-    await writeAudit(tx, { eventType: "admin.club_deletion_cancel", subjectId: id, clubId: null, actorUserId: actorId, payload: { requestId: id } });
+  return cancelClubDeletion({
+    clubId: row.clubId,
+    userId: actorId,
+    platform: {
+      requestId: id,
+      // The reason of the cancel itself is the one text that stays (why the platform stopped it); it goes when the club is deleted after all.
+      record: async (tx) => {
+        await recordEvent(tx, id, "cancel", actorId, reason);
+        await writeAudit(tx, { eventType: "admin.club_deletion_cancel", subjectId: id, clubId: null, actorUserId: actorId, payload: { requestId: id } });
+      },
+    },
   });
-  return cancelled;
 }
 
 // --- deletion without a request (four eyes) -------------------------------------------------------------------------------
@@ -241,6 +269,7 @@ export async function confirmProposal(proposalId: string, actorId: string, now =
   return db.transaction(async (tx) => {
     const [proposal] = await tx.select().from(clubDeletionProposals).where(eq(clubDeletionProposals.id, proposalId)).for("update");
     if (!proposal) throw new NotFoundError("Proposal not found");
+    if (proposal.status === "expired") throw new ConflictError("The proposal has expired", { details: { code: "proposal_expired" } });
     if (proposal.status !== "pending") throw new ConflictError("The proposal is already decided", { details: { code: "proposal_decided" } });
     if (proposal.proposedBy === actorId) throw new ForbiddenError("A second platform admin has to confirm the deletion", { details: { code: "second_admin_required" } });
     if (proposal.expiresAt.getTime() <= now.getTime()) throw new ConflictError("The proposal has expired", { details: { code: "proposal_expired" } });
@@ -257,7 +286,7 @@ export async function confirmProposal(proposalId: string, actorId: string, now =
 /** Any admin (the proposer included) may withdraw / reject a pending proposal. */
 export async function rejectProposal(proposalId: string, actorId: string, now = new Date()): Promise<ClubDeletionProposalRow> {
   return db.transaction(async (tx) => {
-    const [row] = await tx.update(clubDeletionProposals).set({ status: "rejected", decidedBy: actorId, decidedAt: now }).where(and(eq(clubDeletionProposals.id, proposalId), eq(clubDeletionProposals.status, "pending"))).returning();
+    const [row] = await tx.update(clubDeletionProposals).set({ status: "rejected", decidedBy: actorId, decidedAt: now, reason: null }).where(and(eq(clubDeletionProposals.id, proposalId), eq(clubDeletionProposals.status, "pending"))).returning();
     if (!row) {
       const [exists] = await tx.select({ id: clubDeletionProposals.id }).from(clubDeletionProposals).where(eq(clubDeletionProposals.id, proposalId)).limit(1);
       if (!exists) throw new NotFoundError("Proposal not found");

@@ -84,6 +84,8 @@ const requestAttempts = (): number => {
 clubDeletionRoutes.post("/:clubId/deletion", requireOwner, perUser("club-deletion-request", 10 * 60_000, requestAttempts()), zValidator("json", requestSchema, invalid), async (c) => {
   const clubId = c.get("clubId");
   const body = c.req.valid("json");
+  // A platform admin who acts as the owner must use the platform's way (four eyes, notice), not the owner's.
+  if (c.get("session").impersonatedBy) throw new ForbiddenError("Not possible while acting as another user", { details: { code: "impersonation_not_allowed" } });
   if (await openDeletionOf(clubId)) throw new ConflictError("A deletion is already requested for this club", { details: { code: "deletion_already_requested" } });
   // Name first (cheap, no secret involved), then the fresh proof of identity.
   await assertConfirmName(clubId, body.confirmName);
