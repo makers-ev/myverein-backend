@@ -9,6 +9,7 @@ import { admin, bearer, openAPI, organization, twoFactor } from "better-auth/plu
 import { organization as organizationTable, user as userTable } from "./auth-schema.js";
 import { db } from "../db/client.js";
 import { isSlugReserved } from "../lib/club-slug.js";
+import { openDeletionOf } from "../lib/club-deletion-state.js";
 import { ensureConsentPurposes } from "../lib/consent-purposes.js";
 import { assertRejoinAllowed, ensureClubMember, markDetachedMembersLeft } from "../lib/club-members.js";
 import { recordKeyReturnsForRemovedAccount } from "../lib/key-returns.js";
@@ -26,7 +27,7 @@ import { APP_NAME, buildResetPasswordEmail, buildVerifyEmailEmail, LOGO_CID, LOG
 import { isHttpsDeployment, trustedOrigins } from "../lib/trusted-origins.js";
 import { accessControl, adminRole, userRole } from "./permissions.js";
 import { writeAudit } from "../lib/audit.js";
-import { isGatedOrgPath, mayUseOrgEndpoints, targetOrganizationId } from "../lib/org-access.js";
+import { isGatedOrgPath, mayUseOrgEndpoints, orgDeletionBlock, targetOrganizationIds } from "../lib/org-access.js";
 
 if (!process.env.WEB_ORIGIN) {
   throw new Error("WEB_ORIGIN is not set. Copy .env.example to .env and configure it.");
@@ -49,6 +50,15 @@ if (!authSecret) {
 function rejoinBlocked(err: unknown): never {
   if (err instanceof ConflictError) throw new APIError("CONFLICT", { message: err.message });
   throw err;
+}
+
+function deletionBlocked(request: { status: string; scheduledFor: Date }): never {
+  throw new APIError("FORBIDDEN", { code: "CLUB_DELETION_PENDING", message: "This club is scheduled for deletion and is read-only", details: { code: "club_deletion_pending", status: request.status, scheduledFor: request.scheduledFor.toISOString() } });
+}
+/** Last line of defence for every way an account can join a club: nobody joins one whose deletion is announced (Wave 18). */
+async function assertNoDeletion(clubId: string): Promise<void> {
+  const open = await openDeletionOf(clubId);
+  if (open) deletionBlocked(open);
 }
 
 /** Language of an account notice: the `Accept-Language` of the request that caused it (German if absent). */
@@ -213,9 +223,11 @@ export const auth = betterAuth({
         // as GET /club-members and /me call ensureClubMember again and repair it.
         // Excluded / deceased persons can't re-join through addMember or an invitation (409); the board reopens first.
         beforeAddMember: async ({ member: adding }) => {
+          await assertNoDeletion(adding.organizationId);
           await assertRejoinAllowed(db, adding.organizationId, adding.userId).catch(rejoinBlocked);
         },
         beforeAcceptInvitation: async ({ invitation, user: accepting }) => {
+          await assertNoDeletion(invitation.organizationId);
           await assertRejoinAllowed(db, invitation.organizationId, accepting.id).catch(rejoinBlocked);
         },
         afterAddMember: async ({ member: addedMember }) => {
@@ -285,11 +297,20 @@ export const auth = betterAuth({
       }
       // Wave 15 review: the organization plugin's member/invitation endpoints bypass clubGuard and its read scoping (they would
       // hand every member's e-mail to guests and external logins). Over HTTP only the board may use them (lib/org-access.ts).
-      if (ctx.request && isGatedOrgPath(ctx.path)) {
+      if (ctx.request && ctx.path.startsWith("/organization/")) {
         const session = await getSessionFromCtx(ctx);
-        if (!session) throw new APIError("UNAUTHORIZED", { message: "Authentication required" });
-        const clubId = await targetOrganizationId(ctx.query as Record<string, unknown> | undefined, ctx.body as Record<string, unknown> | undefined, (session.session as { activeOrganizationId?: string | null }).activeOrganizationId);
-        if (!(await mayUseOrgEndpoints(session.user.id, clubId))) throw new APIError("FORBIDDEN", { message: "Not available; use the MyVerein club routes" });
+        const query = ctx.query as Record<string, unknown> | undefined;
+        const body = ctx.body as Record<string, unknown> | undefined;
+        const activeOrganizationId = (session?.session as { activeOrganizationId?: string | null } | undefined)?.activeOrganizationId;
+        if (isGatedOrgPath(ctx.path)) {
+          if (!session) throw new APIError("UNAUTHORIZED", { message: "Authentication required" });
+          for (const clubId of await targetOrganizationIds(query, body, activeOrganizationId)) {
+            if (!(await mayUseOrgEndpoints(session.user.id, clubId))) throw new APIError("FORBIDDEN", { message: "Not available; use the MyVerein club routes" });
+          }
+        }
+        // Wave 18: a club that is about to be deleted is closed for writing here too, one that is being deleted for everything but leaving.
+        const deletion = await orgDeletionBlock({ path: ctx.path, method: ctx.request.method, query, body, userId: session?.user.id ?? null, activeOrganizationId });
+        if (deletion) deletionBlocked(deletion);
       }
     }),
     // Security notice for a password changed while signed in (own change, or set by a platform admin) -- G8.
