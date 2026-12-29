@@ -1,10 +1,9 @@
-import { createHash } from "node:crypto";
-
 import { and, eq, gt, like, or } from "drizzle-orm";
 
 import { organization } from "../auth/auth-schema.js";
 import type { db } from "../db/client.js";
 import { slugReservations } from "../db/schema/club-deletion.js";
+import { deletionHash } from "./deletion-hash.js";
 import { ConflictError, ValidationError } from "./errors.js";
 import type { DbTransaction } from "./member-number.js";
 
@@ -147,8 +146,8 @@ export function pickFreeSlug(base: string, taken: ReadonlySet<string>): string {
   }
 }
 
-/** SHA-256 of a slug: the form in which the deletion log and the reservation know it (never the slug itself). */
-export const slugHash = (slug: string): string => createHash("sha256").update(slug, "utf8").digest("hex");
+/** Keyed hash of a slug: the form in which the deletion log and the reservation know it (never the slug itself, see `deletion-hash.ts`). */
+export const slugHash = (slug: string): string => deletionHash("slug", slug);
 
 /** Wave 18 D6: the slug of a deleted club stays reserved (`slug_reservations`, 12 months), nobody can found a club under the old address. */
 export async function isSlugReserved(executor: SlugExecutor, slug: string, now: Date = new Date()): Promise<boolean> {

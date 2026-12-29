@@ -11,6 +11,7 @@ import { clubDeletionEvents, clubDeletionProposals, clubDeletionRequests, delete
 import { clubRegistrations } from "../db/schema/club-registrations.js";
 import { adminClubRegistrationRoutes } from "../routes/admin-club-registrations.js";
 import { installErrorHandler } from "../routes/forms-test-support.js";
+import { deletionHash } from "./deletion-hash.js";
 import { assertSlugNotReserved, isSlugReserved, slugHash, uniqueClubSlug } from "./club-slug.js";
 import { ruleOf } from "./retention/rules.js";
 import { clubDeletionLogOld } from "./retention/categories.js";
@@ -50,7 +51,15 @@ describe("slug reservation (Wave 18 D6)", () => {
   });
 
   it("hashes the slug (SHA-256) and honours the end date", async () => {
-    expect(slugHash("abc")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    // Keyed: neither the plain SHA-256 of the slug (guessable from a copy of the table) nor stable under another key.
+    const hash = slugHash("abc");
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(hash).not.toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    expect(slugHash("abc")).toBe(hash);
+    expect(deletionHash("account", "abc")).not.toBe(hash);
+    vi.stubEnv("DELETION_HASH_SECRET", "another-key-for-this-test-0123456789");
+    expect(slugHash("abc")).not.toBe(hash);
+    vi.unstubAllEnvs();
     expect(await isSlugReserved(db, slug)).toBe(true);
     expect(await isSlugReserved(db, `old-${suffix}`)).toBe(false); // past the end date: free again
     expect(await isSlugReserved(db, `never-${suffix}`)).toBe(false);

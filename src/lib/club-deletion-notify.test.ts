@@ -8,7 +8,8 @@ import { clubMembers } from "../db/schema/club-members.js";
 import { messageDeliveries, notificationPreferences, pushTokens } from "../db/schema/communication.js";
 import { jobs } from "../db/schema/jobs.js";
 import { createClub, dropClubs } from "../routes/forms-test-support.js";
-import { cancelClubDeletion, requestClubDeletion, sha256Hex } from "./club-deletion.js";
+import { cancelClubDeletion, requestClubDeletion } from "./club-deletion.js";
+import { slugHash } from "./club-slug.js";
 import { runClubDeletion } from "./club-deletion-job.js";
 import { CLUB_DELETION_NOTIFY_JOB_TYPE, handleClubDeletionNotify } from "./club-deletion-notify.js";
 import { runClubDeletionSweep } from "./club-deletion-sweep.js";
@@ -65,7 +66,7 @@ describe("club deletion notices (Wave 18 B6)", () => {
     }
     await db.delete(messageDeliveries).where(eq(messageDeliveries.eventKey, "club_deletion.confirmed"));
     await db.delete(clubDeletionRequests).where(eq(clubDeletionRequests.clubId, club.clubId));
-    await db.delete(slugReservations).where(eq(slugReservations.slugHash, sha256Hex(club.slug)));
+    await db.delete(slugReservations).where(eq(slugReservations.slugHash, slugHash(club.slug)));
     await dropClubs([club.clubId], [...club.userIds, ...extraUsers]);
     await closeDatabase();
   }, 60_000);

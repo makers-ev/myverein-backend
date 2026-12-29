@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { Context } from "hono";
 
@@ -30,8 +28,6 @@ export function deletionGraceDays(): number {
   const n = Number(process.env.CLUB_DELETION_GRACE_DAYS);
   return Number.isFinite(n) && n >= 1 ? Math.min(90, Math.floor(n)) : 30;
 }
-
-export const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
 export { assertClubNotPendingDeletion, ClubDeletionPendingError, deletionsOf, openDeletionOf } from "./club-deletion-state.js";
 import { openDeletionOf } from "./club-deletion-state.js";

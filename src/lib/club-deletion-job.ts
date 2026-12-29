@@ -16,7 +16,7 @@ import { jobs } from "../db/schema/jobs.js";
 import { mediaFiles } from "../db/schema/media-files.js";
 import { consentPurposes, consentRecords, consentTexts } from "../db/schema/privacy.js";
 import { writeAudit } from "./audit.js";
-import { clearDeletionTexts, sha256Hex } from "./club-deletion.js";
+import { clearDeletionTexts } from "./club-deletion.js";
 import { CONFIRMATION_MAX_ATTEMPTS } from "./club-deletion-notify.js";
 import { stopClubJobs } from "./club-deletion-club-jobs.js";
 import { eraseRegistrations, registrationIdsOf } from "./club-deletion-registration.js";
@@ -26,6 +26,8 @@ import type { JobContext } from "./jobs/registry.js";
 import { logger } from "./logger.js";
 import { purgeClubMedia } from "./media.js";
 import { isOwnerRole } from "./member-protection.js";
+import { slugHash } from "./club-slug.js";
+import { deletionHash } from "./deletion-hash.js";
 import { CodedError, safeErrorSummary } from "./safe-error.js";
 
 /**
@@ -147,7 +149,7 @@ async function stepLock(req: ClubDeletionRequestRow, now: Date): Promise<boolean
   const accounts = await db.select({ userId: member.userId, role: member.role }).from(member).where(eq(member.organizationId, clubId));
   const snapshot: DeletionSnapshot = req.snapshot ?? {
     clubName: org.name,
-    slugHash: sha256Hex(org.slug),
+    slugHash: slugHash(org.slug),
     memberCount: members?.n ?? 0,
     fileCount: files?.n ?? 0,
     ownerUserIds: accounts.filter((a) => isOwnerRole(a.role)).map((a) => a.userId),
@@ -212,7 +214,7 @@ async function stepTombstone(req: ClubDeletionRequestRow): Promise<void> {
   if (!snap) throw new CodedError("snapshot_missing");
   await db
     .insert(deletedClubs)
-    .values({ slugHash: snap.slugHash, requestId: req.id, memberCount: snap.memberCount, fileCount: snap.fileCount, requestedByHash: req.requestedBy ? sha256Hex(req.requestedBy) : null })
+    .values({ slugHash: snap.slugHash, requestId: req.id, memberCount: snap.memberCount, fileCount: snap.fileCount, requestedByHash: req.requestedBy ? deletionHash("account", req.requestedBy) : null })
     .onConflictDoNothing({ target: deletedClubs.requestId });
 }
 

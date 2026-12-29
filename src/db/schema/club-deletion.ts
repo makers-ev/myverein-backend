@@ -118,7 +118,7 @@ export type ClubDeletionProposalRow = typeof clubDeletionProposals.$inferSelect;
 
 /**
  * Tombstone of a deleted club (Wave 18 B1, deletion log): metadata only -- NO name, address, slug in plain text or member data.
- * `slug_hash` is the SHA-256 of the slug (to answer "was this club deleted" for the owner / supervisory authority on request).
+ * `slug_hash` is a keyed hash (HMAC-SHA256, `lib/deletion-hash.ts`) of the slug (to answer "was this club deleted" for the owner / supervisory authority on request).
  */
 export const deletedClubs = pgTable(
   "deleted_clubs",
@@ -131,7 +131,7 @@ export const deletedClubs = pgTable(
       .references(() => clubDeletionRequests.id, { onDelete: "restrict" }),
     memberCount: integer("member_count").notNull().default(0),
     fileCount: integer("file_count").notNull().default(0),
-    // SHA-256 of the requesting account id (the account may be erased later; the hash still lets the owner prove it was theirs).
+    // Keyed hash (HMAC-SHA256) of the requesting account id (the account may be erased later; the hash still lets the owner prove it was theirs).
     requestedByHash: text("requested_by_hash"),
   },
   (table) => [uniqueIndex("deleted_clubs_request_uq").on(table.requestId), index("deleted_clubs_slug_hash_idx").on(table.slugHash)],

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -20,12 +20,13 @@ import { DEFAULT_DEMO_PASSWORD, type DemoOptions } from "../scripts/demo/context
 import { findClubBySlug, resetDemoClub } from "../scripts/demo/reset.js";
 import { seedDemoClub } from "../scripts/seed-demo.js";
 import { writeAudit } from "./audit.js";
-import { cancelClubDeletion, requestClubDeletion, sha256Hex } from "./club-deletion.js";
+import { cancelClubDeletion, requestClubDeletion } from "./club-deletion.js";
 import { DELETION_STEPS, EXPLICIT_DELETION_TABLES, RESTRICT_TABLES, runClubDeletion, type DeletionStep } from "./club-deletion-job.js";
 import { clubColumns, RETAINED_BY_DESIGN } from "./club-deletion-verify.js";
 import { handleArchiveExport, requestArchiveExport } from "./club-archive.js";
 import { createUploadedDocument } from "./documents.js";
-import { isSlugReserved, uniqueClubSlug } from "./club-slug.js";
+import { isSlugReserved, slugHash, uniqueClubSlug } from "./club-slug.js";
+import { deletionHash } from "./deletion-hash.js";
 import { DOCUMENT_TYPES, MAX_DOCUMENT_BYTES, storeUpload } from "./media.js";
 import { UPLOADS_DIR } from "./storage.js";
 
@@ -133,7 +134,7 @@ describe("club deletion job end to end (Wave 18 B4)", () => {
     const sessionToken = `sess-${suffix}`;
     await db.insert(session).values({ id: sessionToken, token: sessionToken, userId: ownerUserId, expiresAt: new Date(Date.now() + 3_600_000), updatedAt: new Date(), activeOrganizationId: clubId });
     const ownerMember = (await db.query.member.findFirst({ where: and(eq(member.organizationId, clubId), eq(member.userId, ownerUserId)) }))!;
-    await db.insert(calendarFeedTokens).values({ clubId, memberId: ownerMember.id, tokenHash: sha256Hex(`feed-${suffix}`) });
+    await db.insert(calendarFeedTokens).values({ clubId, memberId: ownerMember.id, tokenHash: createHash("sha256").update(`feed-${suffix}`).digest("hex") });
     await db.insert(pushTokens).values([
       { userId: ownerUserId, token: `ExponentPushToken[owner-${suffix}]`, platform: "ios" },
       { userId: sharedUserId, token: `ExponentPushToken[shared-${suffix}]`, platform: "ios" },
@@ -159,7 +160,7 @@ describe("club deletion job end to end (Wave 18 B4)", () => {
     await db.delete(jobs).where(like(jobs.dedupeKey, `%${suffix}%`));
     await db.delete(user).where(like(user.email, `%@${opts.emailDomain}`));
     await db.delete(user).where(eq(user.id, strangerId));
-    await db.delete(slugReservations).where(eq(slugReservations.slugHash, sha256Hex(opts.slug)));
+    await db.delete(slugReservations).where(eq(slugReservations.slugHash, slugHash(opts.slug)));
     if (requestId) {
       await db.delete(deletedClubs).where(eq(deletedClubs.requestId, requestId));
       await db.delete(clubDeletionRequests).where(eq(clubDeletionRequests.id, requestId));
@@ -253,12 +254,12 @@ describe("club deletion job end to end (Wave 18 B4)", () => {
     expect(request).toMatchObject({ status: "deleted", step: "finalize", reason: null, snapshot: null, lastError: null, lockedUntil: null });
     expect(request!.executedAt).toBeInstanceOf(Date);
     const [tomb] = await db.select().from(deletedClubs).where(eq(deletedClubs.requestId, requestId));
-    expect(tomb).toMatchObject({ slugHash: sha256Hex(opts.slug), memberCount: memberCountBefore, requestedByHash: sha256Hex(ownerUserId) });
+    expect(tomb).toMatchObject({ slugHash: slugHash(opts.slug), memberCount: memberCountBefore, requestedByHash: deletionHash("account", ownerUserId) });
     expect(tomb!.fileCount).toBeGreaterThan(5);
     expect(JSON.stringify(tomb)).not.toContain(opts.slug);
     expect(JSON.stringify(tomb)).not.toContain(opts.clubName);
 
-    const [reservation] = await db.select().from(slugReservations).where(eq(slugReservations.slugHash, sha256Hex(opts.slug)));
+    const [reservation] = await db.select().from(slugReservations).where(eq(slugReservations.slugHash, slugHash(opts.slug)));
     const months = (reservation!.until.getTime() - Date.now()) / 86_400_000 / 30.4;
     expect(months).toBeGreaterThan(11.5);
     expect(months).toBeLessThan(12.5);
@@ -285,7 +286,7 @@ describe("club deletion job: resume and cancel (Wave 18 B4)", () => {
         await db.delete(clubDeletionRequests).where(eq(clubDeletionRequests.id, req.id));
       }
       await db.delete(organization).where(eq(organization.id, id));
-      await db.delete(slugReservations).where(eq(slugReservations.slugHash, sha256Hex(`resume-${id}`)));
+      await db.delete(slugReservations).where(eq(slugReservations.slugHash, slugHash(`resume-${id}`)));
     }
     await db.delete(jobs).where(like(jobs.dedupeKey, `%resume-${suffix}%`));
     for (const id of userIds) await db.delete(user).where(eq(user.id, id));
