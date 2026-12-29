@@ -4,6 +4,7 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 
 import { BadRequestError, NotFoundError, ValidationError } from "../lib/errors.js";
+import { openDeletionOf } from "../lib/club-deletion-state.js";
 import { recordPublicLead } from "../lib/club-leads.js";
 import { latestPublishedNotice } from "../lib/privacy-notice.js";
 import { cleanText } from "../lib/text-policy.js";
@@ -143,6 +144,8 @@ publicClubRoutes.post("/clubs/:slug/leads", async (c) => {
   const live = SLUG_RE.test(slug) ? await liveClubBySlug(slug) : null;
   // No form without the club's published privacy notice (same 404 as a page without form).
   if (!live || !live.content.leadFormEnabled || !(await latestPublishedNotice(live.club.id))) return publicNotFound(c);
+  // Wave 18: no new enquiries while the deletion of the club is announced; answers like a form that is switched off.
+  if (await openDeletionOf(live.club.id)) return publicNotFound(c);
   const parsed = leadSchema.safeParse(await readJson(c));
   if (!parsed.success) throw new ValidationError("Invalid request body", { details: parsed.error.issues });
   const body = parsed.data;

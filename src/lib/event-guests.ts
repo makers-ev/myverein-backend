@@ -4,6 +4,7 @@ import { and, count, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm
 
 import { organization } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
+import { assertClubNotPendingDeletion, openDeletionOf } from "./club-deletion-state.js";
 import { isClubSuspended } from "./club-platform.js";
 import { eventAttendees, type EventAttendeeRow } from "../db/schema/event-attendees.js";
 import { events, type EventRow } from "../db/schema/events.js";
@@ -48,8 +49,9 @@ export async function eventByPublicToken(token: string): Promise<{ event: EventR
     .from(events)
     .innerJoin(calendars, eq(calendars.id, events.calendarId))
     .where(eq(events.publicRegistrationTokenHash, hashToken(token)));
-  // A club suspended by the platform (Wave 15 B7) has no reachable public links.
+  // A club suspended by the platform (Wave 15 B7) has no reachable public links; neither has one whose deletion is running (Wave 18).
   if (!row || (await isClubSuspended(row.clubId))) return null;
+  if ((await openDeletionOf(row.clubId))?.status === "deleting") return null;
   return row;
 }
 
@@ -115,6 +117,8 @@ export interface GuestRegisterInput {
  * pending or already registered (no oracle for e-mail addresses): the outcome is only visible in the mail.
  */
 export async function registerGuest(clubId: string, event: EventRow, input: GuestRegisterInput): Promise<void> {
+  // Wave 18: nobody new signs up while the deletion of the club is announced (cancelling an existing registration stays possible).
+  await assertClubNotPendingDeletion(clubId);
   const email = input.email.trim().toLowerCase();
   const lang = await languageFor(clubId, input.language);
   const code = newToken();
@@ -166,6 +170,7 @@ export async function confirmGuest(code: string, languageHint?: unknown): Promis
   if (!found) return null;
   const lang = await languageFor(found.clubId, languageHint);
   if (found.row.guestConfirmedAt !== null) return { status: found.row.status, partySize: found.row.partySize, manageToken: null, event: found.event, clubId: found.clubId, alreadyConfirmed: true };
+  await assertClubNotPendingDeletion(found.clubId);
 
   const outcome = await db.transaction(async (tx) => {
     const event = await lockEvent(tx, found.event.id);
@@ -211,6 +216,7 @@ export async function guestByManageToken(token: string): Promise<GuestRegistrati
 
 /** Changes party size / answers of a guest registration (same seat rules as for members). */
 export async function updateGuest(reg: GuestRegistration, input: { partySize?: number | undefined; answers?: unknown; name?: string | undefined }): Promise<{ status: string; partySize: number; promoted: Promoted[] }> {
+  await assertClubNotPendingDeletion(reg.clubId);
   return db.transaction(async (tx) => {
     const event = await lockEvent(tx, reg.event.id);
     const [row] = await tx.select().from(eventAttendees).where(eq(eventAttendees.id, reg.row.id)).for("update");
