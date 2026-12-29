@@ -133,7 +133,7 @@ describe("club deletion notices (Wave 18 B6)", () => {
       const summary = await runClubDeletionSweep();
       expect(summary.reminders).toBeGreaterThanOrEqual(1);
       await runClubDeletionSweep();
-      const queued = await db.select().from(jobs).where(eq(jobs.dedupeKey, `club_deletion_notify:${id}:reminder_7d`));
+      const queued = await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_notify:${id}:reminder_7d:%`));
       expect(queued).toHaveLength(1);
       await handleClubDeletionNotify(jobOf(id, { kind: "reminder_7d" }));
       const rows = await deliveries("club_deletion.reminder", `${id}#reminder_7d`);
@@ -147,13 +147,17 @@ describe("club deletion notices (Wave 18 B6)", () => {
     it("reminds 2 days before the date instead (not both) and not for a request on hold", async () => {
       await db.update(clubDeletionRequests).set({ requestedAt: new Date(Date.now() - 28 * DAY), scheduledFor: new Date(Date.now() + 1.5 * DAY) }).where(eq(clubDeletionRequests.id, id));
       await runClubDeletionSweep();
-      expect(await db.select().from(jobs).where(eq(jobs.dedupeKey, `club_deletion_notify:${id}:reminder_2d`))).toHaveLength(1);
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_notify:${id}:reminder_2d:%`))).toHaveLength(1);
       await db.update(clubDeletionRequests).set({ status: "on_hold" }).where(eq(clubDeletionRequests.id, id));
       await handleClubDeletionNotify(jobOf(id, { kind: "reminder_2d" }));
-      expect(await deliveries("club_deletion.reminder", `${id}#reminder_2d`)).toHaveLength(0);
+      const refId = `${id}#reminder_2d#${new Date(Date.now() + 1.5 * DAY).toISOString().slice(0, 10)}`;
+      expect(await deliveries("club_deletion.reminder", refId)).toHaveLength(0);
       await db.update(clubDeletionRequests).set({ status: "requested" }).where(eq(clubDeletionRequests.id, id));
       await handleClubDeletionNotify(jobOf(id, { kind: "reminder_2d" }));
-      expect((await deliveries("club_deletion.reminder", `${id}#reminder_2d`)).length).toBeGreaterThan(0);
+      const sent = await deliveries("club_deletion.reminder", refId);
+      expect(sent.length).toBeGreaterThan(0);
+      // The text counts the real days, not the configured 2.
+      expect((sent[0]!.content as { body: string }).body).toMatch(/Das ist (morgen|in 2 Tagen)\./);
     });
 
     it("starts a due deletion once, restarts a running one whose runner is gone, and leaves a held or busy one alone", async () => {
@@ -201,8 +205,11 @@ describe("club deletion notices (Wave 18 B6)", () => {
     const mail = rows.find((r) => r.channel === "email")!;
     expect(mail).toMatchObject({ address: `forms-delnote-founder-${suffix}@example.com`, status: "queued" });
     const content = mail.content as { title: string; body: string };
-    expect(content.title).toContain(clubName);
+    expect(content.body).toContain(clubName);
     expect(content.body).toContain(tomb!.id);
+    // The copy in the app stays stored: neutral.
+    expect(JSON.stringify(rows.find((r) => r.channel === "in_app")!.content)).not.toContain(clubName);
+    expect(JSON.stringify(rows.find((r) => r.channel === "in_app")!.content)).toContain(tomb!.id);
     expect(content.body).toMatch(/\d{2}\.\d{2}\.\d{4}/);
     // Nothing about members, files or the reason.
     expect(JSON.stringify(content)).not.toMatch(/Ohne Konto|Längst Weg/);

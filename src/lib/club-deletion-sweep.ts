@@ -1,9 +1,9 @@
-import { and, eq, gt, isNull, lt, lte, or } from "drizzle-orm";
+import { and, eq, gt, isNull, lt, lte, or, sql } from "drizzle-orm";
 
 import { db } from "../db/client.js";
 import { clubDeletionProposals, clubDeletionRequests } from "../db/schema/club-deletion.js";
 import { CLUB_DELETION_EXECUTE_JOB_TYPE, ensureDeletionJob, handleClubDeletionExecute } from "./club-deletion-job.js";
-import { CLUB_DELETION_NOTIFY_JOB_TYPE, enqueueDeletionNotice, handleClubDeletionNotify, REMINDER_AFTER_REQUEST_DAYS, REMINDER_BEFORE_DATE_DAYS } from "./club-deletion-notify.js";
+import { CLUB_DELETION_NOTIFY_JOB_TYPE, enqueueDeletionNotice, handleClubDeletionNotify, REMINDER_AFTER_REQUEST_DAYS, REMINDER_BEFORE_DATE_DAYS, scrubFinishedConfirmations } from "./club-deletion-notify.js";
 import { registerJob, registerRecurringJob } from "./jobs/registry.js";
 
 /**
@@ -45,19 +45,25 @@ export async function runClubDeletionSweep(now: Date = new Date()): Promise<Dele
   const stuck = await db.select({ id: clubDeletionRequests.id }).from(clubDeletionRequests).where(and(eq(clubDeletionRequests.status, "deleting"), idle));
   for (const row of stuck) if (await ensureDeletionJob(row.id)) result.restarted += 1;
 
-  // 3. Reminders to the owner: 7 days after the request (only while the date is still more than 2 days away) and 2 days before it.
+  // 3. Reminders to the owner: 7 days after the request (only while the date is still more than 2 days away) and 2 days before it. The key
+  // carries the date and the number of releases: after a hold the reminder is due again for the new date.
   const waiting = await db
-    .select({ id: clubDeletionRequests.id, requestedAt: clubDeletionRequests.requestedAt, scheduledFor: clubDeletionRequests.scheduledFor })
+    .select({
+      id: clubDeletionRequests.id,
+      requestedAt: clubDeletionRequests.requestedAt,
+      scheduledFor: clubDeletionRequests.scheduledFor,
+      // Raw outer reference: drizzle drops the table name of a column in a single-table select, and `id` would mean the event.
+      releases: sql<number>`(SELECT count(*)::int FROM club_deletion_events e WHERE e.request_id = club_deletion_requests.id AND e.action = 'unhold')`,
+    })
     .from(clubDeletionRequests)
     .where(and(eq(clubDeletionRequests.status, "requested"), gt(clubDeletionRequests.scheduledFor, now)));
   for (const row of waiting) {
     const untilDate = row.scheduledFor.getTime() - now.getTime();
+    const key = `:${row.scheduledFor.toISOString()}:${row.releases}`;
     if (untilDate <= REMINDER_BEFORE_DATE_DAYS * DAY_MS) {
-      await enqueueDeletionNotice(row.id, "reminder_2d");
-      result.reminders += 1;
+      if (await enqueueDeletionNotice(row.id, "reminder_2d", db, key)) result.reminders += 1;
     } else if (now.getTime() - row.requestedAt.getTime() >= REMINDER_AFTER_REQUEST_DAYS * DAY_MS) {
-      await enqueueDeletionNotice(row.id, "reminder_7d");
-      result.reminders += 1;
+      if (await enqueueDeletionNotice(row.id, "reminder_7d", db, key)) result.reminders += 1;
     }
   }
 
@@ -68,6 +74,9 @@ export async function runClubDeletionSweep(now: Date = new Date()): Promise<Dele
     .where(and(eq(clubDeletionProposals.status, "pending"), lt(clubDeletionProposals.expiresAt, now)))
     .returning({ id: clubDeletionProposals.id });
   result.proposalsExpired = expired.length;
+
+  // 5. Confirmation jobs that ended without their handler keep no club name.
+  await scrubFinishedConfirmations();
   return result;
 }
 

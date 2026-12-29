@@ -134,7 +134,7 @@ export async function handleEmailDelivery(job: JobContext): Promise<void> {
 /**
  * Reaper: a delivery still `queued`/`sending` although its job ended `dead` (lease expired after the last attempt, so the
  * handler never got to mark it) becomes `failed` (`job_dead`) and shows up for resend-failed. Rows with a live job
- * (e.g. re-queued by resend-failed) are left alone. Returns the number of rows changed.
+ * (e.g. re-queued by resend-failed) are left alone. A `sensitive` text of such a delivery is wiped. Returns the number of rows changed.
  */
 export async function reapDeadDeliveries(): Promise<number> {
   const result = await db.execute(sql`
@@ -147,6 +147,10 @@ export async function reapDeadDeliveries(): Promise<number> {
         (d.channel = 'push' AND EXISTS (SELECT 1 FROM jobs j WHERE j.type = 'notify.push' AND j.status = 'dead' AND j.payload->'deliveryIds' ? d.id::text)
           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.type = 'notify.push' AND j.status IN ('queued', 'running', 'failed') AND j.payload->'deliveryIds' ? d.id::text))
       )`);
+  // The mail job wipes a sensitive text itself; for one whose job died this is the only place that can.
+  await db.execute(sql`
+    UPDATE message_deliveries SET content = content || '{"body": "", "ctaUrl": null, "rendered": null}'::jsonb
+    WHERE channel = 'email' AND status = 'failed' AND error_code = 'job_dead' AND content->>'sensitive' = 'true' AND content->>'body' <> ''`);
   return result.rowCount ?? 0;
 }
 

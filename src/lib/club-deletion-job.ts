@@ -17,6 +17,7 @@ import { mediaFiles } from "../db/schema/media-files.js";
 import { consentPurposes, consentRecords, consentTexts } from "../db/schema/privacy.js";
 import { writeAudit } from "./audit.js";
 import { sha256Hex } from "./club-deletion.js";
+import { CONFIRMATION_MAX_ATTEMPTS } from "./club-deletion-notify.js";
 import { stopClubJobs } from "./club-deletion-club-jobs.js";
 import { eraseRegistrations, registrationIdsOf } from "./club-deletion-registration.js";
 import { deletionLeftovers } from "./club-deletion-verify.js";
@@ -269,7 +270,10 @@ async function stepFinalize(req: ClubDeletionRequestRow): Promise<void> {
       .values({ slugHash: snap.slugHash, until })
       .onConflictDoUpdate({ target: slugReservations.slugHash, set: { until } });
     await tx.update(deletedClubs).set({ deletedAt: now }).where(eq(deletedClubs.id, tomb.id));
-    await enqueue({ type: "club_deletion_notify", payload: { requestId: req.id, kind: "confirmation", clubName: snap.clubName, ownerUserIds: snap.ownerUserIds, protocolId: tomb.id, deletedAt: now.toISOString() }, dedupeKey: `club_deletion_notify:${req.id}:confirmation` }, tx);
+    await enqueue(
+      { type: "club_deletion_notify", payload: { requestId: req.id, kind: "confirmation", clubName: snap.clubName, ownerUserIds: snap.ownerUserIds, protocolId: tomb.id, deletedAt: now.toISOString() }, dedupeKey: `club_deletion_notify:${req.id}:confirmation`, maxAttempts: CONFIRMATION_MAX_ATTEMPTS },
+      tx,
+    );
     await patchOwned(req, { status: "deleted", step: "finalize", executedAt: now, reason: null, snapshot: null, lastError: null, lockedUntil: null, lockToken: null, nextAttemptAt: null }, tx);
     await writeAudit(tx, { eventType: "club_deletion.execute", subjectId: req.id, clubId: null, actorUserId: null, payload: { requestId: req.id, memberCount: snap.memberCount, fileCount: snap.fileCount } });
   });

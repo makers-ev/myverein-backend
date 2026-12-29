@@ -176,6 +176,8 @@ export async function cancelClubDeletion(args: { clubId: string; userId: string;
       if (open) throw new ConflictError("The deletion is already running and cannot be cancelled", { details: { code: "deletion_running" } });
       throw new NotFoundError("No deletion is requested for this club");
     }
+    // The members who were told about the deletion are told that it is off.
+    await enqueueDeletionNotice(row.id, "cancelled", tx);
     await writeAudit(tx, { eventType: "club_deletion.cancel", subjectId: row.id, actorUserId: args.userId, clubId: args.clubId, payload: { clubId: args.clubId, requestId: row.id } });
     return row;
   });

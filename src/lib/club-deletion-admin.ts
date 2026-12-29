@@ -191,7 +191,9 @@ export async function unholdDeletion(id: string, actorId: string, reason: string
     const [updated] = await tx.update(clubDeletionRequests).set({ status: "requested", scheduledFor }).where(eq(clubDeletionRequests.id, id)).returning();
     await recordEvent(tx, id, "unhold", actorId, reason);
     await writeAudit(tx, { eventType: "admin.club_deletion_unhold", subjectId: id, clubId: null, actorUserId: actorId, payload: { requestId: id } });
-    if (moved) await enqueueDeletionNotice(id, "rescheduled", tx, `:${scheduledFor.toISOString().slice(0, 10)}`);
+    // Also when an earlier new date (`expedite`) may not have reached the members because of the hold; who knows it is not told twice.
+    const [expedited] = await tx.select({ id: clubDeletionEvents.id }).from(clubDeletionEvents).where(and(eq(clubDeletionEvents.requestId, id), eq(clubDeletionEvents.action, "expedite"))).limit(1);
+    if (moved || expedited) await enqueueDeletionNotice(id, "rescheduled", tx, `:${scheduledFor.toISOString()}:${now.getTime()}`);
     return updated!;
   });
 }
