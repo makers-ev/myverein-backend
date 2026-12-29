@@ -12,7 +12,7 @@ import { auditLog } from "../db/schema/audit-log.js";
 import { calendarFeedTokens } from "../db/schema/calendar-feed-tokens.js";
 import { clubDeletionRequests, deletedClubs, slugReservations } from "../db/schema/club-deletion.js";
 import { clubRegistrationDocuments, clubRegistrations } from "../db/schema/club-registrations.js";
-import { pushTokens } from "../db/schema/communication.js";
+import { messageDeliveries, pushTokens } from "../db/schema/communication.js";
 import { documentFolders } from "../db/schema/documents.js";
 import { jobs } from "../db/schema/jobs.js";
 import { mediaFiles } from "../db/schema/media-files.js";
@@ -22,12 +22,16 @@ import { seedDemoClub } from "../scripts/seed-demo.js";
 import { writeAudit } from "./audit.js";
 import { cancelClubDeletion, requestClubDeletion } from "./club-deletion.js";
 import { DELETION_STEPS, EXPLICIT_DELETION_TABLES, RESTRICT_TABLES, runClubDeletion, type DeletionStep } from "./club-deletion-job.js";
+import { deletionWorker, fullTextScan } from "./club-deletion-test-support.js";
 import { clubColumns, RETAINED_BY_DESIGN } from "./club-deletion-verify.js";
 import { handleArchiveExport, requestArchiveExport } from "./club-archive.js";
 import { createUploadedDocument } from "./documents.js";
 import { isSlugReserved, slugHash, uniqueClubSlug } from "./club-slug.js";
 import { deletionHash } from "./deletion-hash.js";
 import { DOCUMENT_TYPES, MAX_DOCUMENT_BYTES, storeUpload } from "./media.js";
+import { JobRegistry } from "./jobs/registry.js";
+import { JobWorker } from "./jobs/worker.js";
+import { EMAIL_JOB_TYPE, handleEmailDelivery, setMailSender } from "./notify/index.js";
 import { UPLOADS_DIR } from "./storage.js";
 
 /**
@@ -91,7 +95,7 @@ describe("schema completeness (Wave 18 B4, R3)", () => {
 describe("club deletion job end to end (Wave 18 B4)", () => {
   const opts: DemoOptions = {
     slug: `demo-deljob-${suffix}`,
-    clubName: "Löschtest Sportverein e.V.",
+    clubName: `Löschtest Sportverein ${suffix} e.V.`,
     emailDomain: `deljob-${suffix}.demo.myverein.local`,
     password: DEFAULT_DEMO_PASSWORD,
     reset: false,
@@ -182,6 +186,8 @@ describe("club deletion job end to end (Wave 18 B4)", () => {
   it("is not due before the date, and a crash after the files step resumes without redoing or losing anything", async () => {
     const request = await requestClubDeletion({ clubId, userId: ownerUserId, reason: "interne Notiz" });
     requestId = request.id;
+    await deletionWorker(requestId).drain(); // the announcement: many stored messages with the club name
+    expect(await db.select().from(messageDeliveries).where(eq(messageDeliveries.refId, requestId))).not.toHaveLength(0);
     expect(await runClubDeletion(requestId)).toBe("skipped"); // grace period still running
     await db.update(clubDeletionRequests).set({ scheduledFor: new Date(Date.now() - 1000) }).where(eq(clubDeletionRequests.id, requestId));
 
@@ -270,8 +276,27 @@ describe("club deletion job end to end (Wave 18 B4)", () => {
     expect(confirm).toMatchObject({ type: "club_deletion_notify", payload: { kind: "confirmation", protocolId: tomb!.id } });
     const [event] = await db.select().from(auditLog).where(and(eq(auditLog.eventType, "club_deletion.execute"), eq(auditLog.subjectId, requestId)));
     expect(event).toMatchObject({ clubId: null, payload: { requestId, memberCount: memberCountBefore } });
-    await db.delete(auditLog).where(eq(auditLog.id, event!.id));
+
+    // The confirmation goes out through the real queue: afterwards neither its job nor the stored mail knows the club.
+    await deletionWorker(requestId).drain();
+    const registry = new JobRegistry();
+    registry.registerJob(EMAIL_JOB_TYPE, handleEmailDelivery);
+    setMailSender(async () => undefined);
+    await new JobWorker({ registry, only: sql`${jobs.payload}->>'deliveryId' IN (SELECT id::text FROM message_deliveries WHERE ref_id = ${requestId})` }).drain();
+    setMailSender(null);
+    expect((await db.select().from(messageDeliveries).where(eq(messageDeliveries.refId, requestId))).filter((d) => d.eventKey === "club_deletion.confirmed").map((d) => d.status).sort()).toEqual(["sent", "sent"]);
   });
+
+  it("no column of any table mentions the club any more: full-text scan for its id, name and slug", async () => {
+    // Allowed on purpose: the request row itself keeps the plain club id (the deletion log, `RETAINED_BY_DESIGN`). Nothing else, and
+    // nothing at all for the name and the slug (the log knows the slug only as a keyed hash).
+    expect(await fullTextScan([clubId])).toEqual({ club_deletion_requests: 1 });
+    expect(await fullTextScan([opts.clubName])).toEqual({});
+    expect(await fullTextScan([opts.slug])).toEqual({});
+    // The scan finds things at all: the shared club is still everywhere.
+    expect(Object.keys(await fullTextScan([sharedClubId]))).toEqual(expect.arrayContaining(["member", "organization"]));
+    await db.delete(auditLog).where(and(eq(auditLog.eventType, "club_deletion.execute"), eq(auditLog.subjectId, requestId)));
+  }, 60_000);
 });
 
 describe("club deletion job: resume and cancel (Wave 18 B4)", () => {
