@@ -18,7 +18,7 @@ import { MalformedImageError, stripImageMetadata } from "./image-sanitize.js";
 import { logger } from "./logger.js";
 import { buildMediaUrl, buildPublicMediaUrl } from "./media-url.js";
 import { checkStorageThresholds, effectiveQuotaBytes, platformQuotaBytes, usedBytes } from "./media-quota.js";
-import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, putObject, sanitizeFilename, writeObject } from "./storage.js";
+import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, putObject, removePrefix, sanitizeFilename, writeObject } from "./storage.js";
 import { writeAudit } from "./audit.js";
 import { incCounter } from "./metrics.js";
 
@@ -337,6 +337,33 @@ export async function markMediaDeleted(storageKey: string, executor: DbExecutor 
 
 export async function purgeMediaFile(storageKey: string): Promise<void> {
   await deleteObject(storageKey).catch((err) => logger.error({ err, key: storageKey }, "[media] failed to remove deleted file"));
+}
+
+/**
+ * Wave 18 B4: removes EVERY file of a club -- live files, tombstones, archive ZIPs -- from the disk and the registry, then whatever is left
+ * below the club's storage prefix (files that never got a registry row). `onBatch` runs after each batch (lease renewal of the deletion
+ * job). Idempotent; returns the number of registry rows removed.
+ */
+export async function purgeClubMedia(clubId: string, onBatch?: () => Promise<void>): Promise<number> {
+  const BATCH = 200;
+  let removed = 0;
+  for (;;) {
+    const rows = await db.select({ id: mediaFiles.id, key: mediaFiles.storageKey }).from(mediaFiles).where(eq(mediaFiles.clubId, clubId)).limit(BATCH);
+    if (rows.length === 0) break;
+    // File first: if the process dies in between, the row is still there and the next run removes it again.
+    for (const row of rows) await purgeMediaFile(row.key);
+    await db.delete(mediaFiles).where(inArray(mediaFiles.id, rows.map((r) => r.id)));
+    removed += rows.length;
+    await onBatch?.();
+  }
+  await removePrefix(clubId);
+  return removed;
+}
+
+/** Wave 18 B4: removes files by key and their registry rows (the proof documents of a club registration, which belong to no club). */
+export async function purgeMediaKeys(keys: readonly string[]): Promise<void> {
+  for (const key of keys) await purgeMediaFile(key);
+  if (keys.length > 0) await db.delete(mediaFiles).where(inArray(mediaFiles.storageKey, [...keys]));
 }
 
 /** Delete = registry tombstone + file. */

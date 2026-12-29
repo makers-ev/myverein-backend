@@ -130,7 +130,7 @@ describe("club deletion and archive (Wave 18 B2, B3)", () => {
         const res = await call(account.cookie, clubId, "deletion");
         expect(res.status).toBe(200);
         expect(res.headers.get("cache-control")).toContain("no-store");
-        expect((await json(res)).data).toEqual({ pending: false, status: "none", scheduledFor: null, requestedAt: null });
+        expect((await json(res)).data).toEqual({ pending: false, status: "none", scheduledFor: null, requestedAt: null, origin: null });
       }
       expect((await call(stranger.cookie, clubId, "deletion")).status).toBe(404);
       expect((await call(null, clubId, "deletion")).status).toBe(401);
@@ -235,7 +235,7 @@ describe("club deletion and archive (Wave 18 B2, B3)", () => {
       for (const account of [board, plain, guest]) {
         const status = (await json(await call(account.cookie, clubId, "deletion"))).data;
         expect(status).toMatchObject({ pending: true, status: "requested", scheduledFor: row!.scheduledFor.toISOString() });
-        expect(Object.keys(status).sort()).toEqual(["pending", "requestedAt", "scheduledFor", "status"]);
+        expect(Object.keys(status).sort()).toEqual(["origin", "pending", "requestedAt", "scheduledFor", "status"]);
       }
       const second = await call(owner.cookie, clubId, "deletion", { method: "POST", body: requestBody() });
       expect(second.status).toBe(409);

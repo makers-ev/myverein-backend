@@ -7,21 +7,22 @@ import { auth } from "../auth/auth.js";
 import { organization, user } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { ballots } from "../db/schema/assembly.js";
-import { clubDeletionRequests, OPEN_DELETION_STATUSES, type ClubDeletionRequestRow } from "../db/schema/club-deletion.js";
+import { clubDeletionRequests, type ClubDeletionRequestRow } from "../db/schema/club-deletion.js";
 import { clubExitRequests } from "../db/schema/club-exit-requests.js";
 import { clubMembers } from "../db/schema/club-members.js";
 import { documents } from "../db/schema/documents.js";
 import { inventoryItems, inventoryLoans } from "../db/schema/inventory.js";
 import { mediaFiles } from "../db/schema/media-files.js";
 import { writeAudit } from "./audit.js";
-import { AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError } from "./errors.js";
+import { enqueueDeletionNotice } from "./club-deletion-notify.js";
+import { ConflictError, ForbiddenError, isUniqueViolation, NotFoundError, ValidationError } from "./errors.js";
 import { isOwnerRole } from "./member-protection.js";
 import { todayBerlin } from "./member-lifecycle.js";
 
 /**
  * Deleting a club at MyVerein (Wave 18 B1-B3). A request is the state: while one is `requested` / `on_hold` the club is in the
  * grace period (read-only, see `middleware/deletion-gate.ts`); cancelling it restores everything because nothing else changed.
- * The deletion job itself (B4) is not part of this module.
+ * The deletion job itself is `club-deletion-job.ts`; the notices are `club-deletion-notify.ts`.
  */
 
 /** Grace period in days (`CLUB_DELETION_GRACE_DAYS`, default 30, clamped to 1-90). */
@@ -32,43 +33,10 @@ export function deletionGraceDays(): number {
 
 export const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
+export { assertClubNotPendingDeletion, ClubDeletionPendingError, deletionsOf, openDeletionOf } from "./club-deletion-state.js";
+import { openDeletionOf } from "./club-deletion-state.js";
+
 type Executor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-/** The open request (requested / on_hold / deleting) of a club, if any. */
-export async function openDeletionOf(clubId: string, executor: Executor = db): Promise<ClubDeletionRequestRow | null> {
-  const [row] = await executor
-    .select()
-    .from(clubDeletionRequests)
-    .where(and(eq(clubDeletionRequests.clubId, clubId), inArray(clubDeletionRequests.status, [...OPEN_DELETION_STATUSES])))
-    .limit(1);
-  return row ?? null;
-}
-
-/** Member-facing deletion state of several clubs in one query (for `GET /my-clubs`, the banner). */
-export async function deletionsOf(clubIds: readonly string[]): Promise<Map<string, { status: string; scheduledFor: Date }>> {
-  if (clubIds.length === 0) return new Map();
-  const rows = await db
-    .select({ clubId: clubDeletionRequests.clubId, status: clubDeletionRequests.status, scheduledFor: clubDeletionRequests.scheduledFor })
-    .from(clubDeletionRequests)
-    .where(and(inArray(clubDeletionRequests.clubId, [...clubIds]), inArray(clubDeletionRequests.status, [...OPEN_DELETION_STATUSES])));
-  return new Map(rows.map((r) => [r.clubId, { status: r.status, scheduledFor: r.scheduledFor }]));
-}
-
-/** `403 CLUB_DELETION_PENDING`: writing is locked while the deletion of the club is announced. */
-export class ClubDeletionPendingError extends AppError {
-  constructor(request: Pick<ClubDeletionRequestRow, "status" | "scheduledFor">) {
-    super("CLUB_DELETION_PENDING", 403, "This club is scheduled for deletion and is read-only", {
-      details: { code: "club_deletion_pending", status: request.status, scheduledFor: request.scheduledFor.toISOString() },
-    });
-    this.name = "ClubDeletionPendingError";
-  }
-}
-
-/** For the entry points that bring NEW people or data into a club (applications, invitations): refused while the deletion is announced. */
-export async function assertClubNotPendingDeletion(clubId: string): Promise<void> {
-  const open = await openDeletionOf(clubId);
-  if (open) throw new ClubDeletionPendingError(open);
-}
 
 export function assertOwner(role: string | null | undefined): void {
   if (!isOwnerRole(role)) throw new ForbiddenError("Only the club owner may do this", { details: { code: "owner_required" } });
@@ -159,35 +127,45 @@ export async function assertConfirmName(clubId: string, confirmName: string): Pr
   if (normalizeName(club.name) !== normalizeName(confirmName)) throw new ValidationError("The club name does not match", { details: { code: "confirm_name_mismatch" } });
 }
 
-export async function requestClubDeletion(args: { clubId: string; userId: string; reason: string | null; now?: Date }): Promise<ClubDeletionRequestRow> {
+type RequestArgs = { clubId: string; userId: string; reason: string | null; now?: Date; origin?: "owner" | "platform" };
+
+/** Inserts the request, the audit entry and the announcement job inside the caller's transaction. */
+export async function insertDeletionRequest(tx: Executor, args: RequestArgs): Promise<ClubDeletionRequestRow> {
   const now = args.now ?? new Date();
   const scheduledFor = new Date(now.getTime() + deletionGraceDays() * 86_400_000);
+  if (await openDeletionOf(args.clubId, tx)) throw new ConflictError("A deletion is already requested for this club", { details: { code: "deletion_already_requested" } });
+  const [row] = await tx
+    .insert(clubDeletionRequests)
+    .values({ clubId: args.clubId, status: "requested", requestedBy: args.userId, requestedAt: now, scheduledFor, reason: args.reason, origin: args.origin ?? "owner" })
+    .returning();
+  // B6: ONE message to all members, scheduled in the same transaction (the request and its announcement exist together or not at all).
+  await enqueueDeletionNotice(row!.id, "announce", tx);
+  await writeAudit(tx, {
+    eventType: "club_deletion.request",
+    subjectId: row!.id,
+    actorUserId: args.userId,
+    clubId: args.clubId,
+    payload: { clubId: args.clubId, requestId: row!.id, scheduledFor: scheduledFor.toISOString(), hasReason: args.reason !== null },
+  });
+  return row!;
+}
+
+export async function requestClubDeletion(args: RequestArgs): Promise<ClubDeletionRequestRow> {
   try {
-    return await db.transaction(async (tx) => {
-      if (await openDeletionOf(args.clubId, tx)) throw new ConflictError("A deletion is already requested for this club", { details: { code: "deletion_already_requested" } });
-      const [row] = await tx
-        .insert(clubDeletionRequests)
-        .values({ clubId: args.clubId, status: "requested", requestedBy: args.userId, requestedAt: now, scheduledFor, reason: args.reason })
-        .returning();
-      await writeAudit(tx, {
-        eventType: "club_deletion.request",
-        subjectId: row!.id,
-        actorUserId: args.userId,
-        clubId: args.clubId,
-        payload: { clubId: args.clubId, requestId: row!.id, scheduledFor: scheduledFor.toISOString(), hasReason: args.reason !== null },
-      });
-      return row!;
-    });
+    return await db.transaction((tx) => insertDeletionRequest(tx, args));
   } catch (err) {
     // The partial unique index is the final arbiter of a race between two owners / two tabs.
-    if ((err as { code?: string } | null)?.code === "23505") throw new ConflictError("A deletion is already requested for this club", { details: { code: "deletion_already_requested" } });
+    if (isUniqueViolation(err)) throw new ConflictError("A deletion is already requested for this club", { details: { code: "deletion_already_requested" } });
     throw err;
   }
 }
 
 /** Cancels the request during the grace period (also an on-hold one). A running deletion (`deleting`) cannot be cancelled any more. */
-export async function cancelClubDeletion(args: { clubId: string; userId: string; now?: Date }): Promise<ClubDeletionRequestRow> {
+export async function cancelClubDeletion(args: { clubId: string; userId: string; now?: Date; byPlatform?: boolean }): Promise<ClubDeletionRequestRow> {
   return db.transaction(async (tx) => {
+    // A deletion the platform started (abuse, legal request) is not the owner's to take back; the platform cancels it itself (B7).
+    const current = await openDeletionOf(args.clubId, tx);
+    if (current?.origin === "platform" && !args.byPlatform) throw new ForbiddenError("This deletion was started by the platform and can only be cancelled by it", { details: { code: "platform_deletion" } });
     const [row] = await tx
       .update(clubDeletionRequests)
       .set({ status: "cancelled", cancelledAt: args.now ?? new Date() })
@@ -205,5 +183,7 @@ export async function cancelClubDeletion(args: { clubId: string; userId: string;
 
 /** What every member of the club may see: the state and the date, nothing else (no reason, no requester). */
 export function shapeDeletionStatus(row: ClubDeletionRequestRow | null) {
-  return row ? { pending: true, status: row.status, scheduledFor: row.scheduledFor.toISOString(), requestedAt: row.requestedAt.toISOString() } : { pending: false, status: "none", scheduledFor: null, requestedAt: null };
+  return row
+    ? { pending: true, status: row.status, scheduledFor: row.scheduledFor.toISOString(), requestedAt: row.requestedAt.toISOString(), origin: row.origin }
+    : { pending: false, status: "none", scheduledFor: null, requestedAt: null, origin: null };
 }

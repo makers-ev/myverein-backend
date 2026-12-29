@@ -512,6 +512,13 @@
       "when": 1798579430611,
       "tag": "0072_club_archive_exports",
       "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1798580708899,
+      "tag": "0073_club_deletion_job",
+      "breakpoints": true
     }
   ]
 }

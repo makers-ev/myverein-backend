@@ -77,6 +77,11 @@ export function openObjectStream(key: string): NodeJS.ReadableStream {
   return createReadStream(resolveInside(key));
 }
 
+/** Removes a whole key prefix (directory) with everything below it (same traversal guard). A missing prefix is not an error. */
+export async function removePrefix(prefix: string): Promise<void> {
+  await rm(resolveInside(prefix), { recursive: true, force: true });
+}
+
 /** Last modification time of a stored file in epoch milliseconds (same traversal guard). */
 export async function objectMtimeMs(key: string): Promise<number> {
   return (await stat(resolveInside(key))).mtimeMs;
