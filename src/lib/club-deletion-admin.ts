@@ -13,7 +13,7 @@ import {
 } from "../db/schema/club-deletion.js";
 import { writeAudit } from "./audit.js";
 import { cancelClubDeletion, deletionGraceDays, insertDeletionRequest } from "./club-deletion.js";
-import { enqueueDeletionExecute } from "./club-deletion-job.js";
+import { ensureDeletionJob } from "./club-deletion-job.js";
 import { enqueueDeletionNotice } from "./club-deletion-notify.js";
 import { ConflictError, ForbiddenError, isUniqueViolation, NotFoundError } from "./errors.js";
 
@@ -36,10 +36,12 @@ export const PROPOSAL_TTL_HOURS = 48;
 /** Days of history shown next to the open requests. */
 export const RECENT_DAYS = 90;
 const DAY_MS = 86_400_000;
+/** A lease that ended this long ago without a new run: the sweeper (every 5 minutes) should have restarted it. */
+const STUCK_AFTER_MS = 15 * 60_000;
 
 type Event = "expedite" | "hold" | "unhold" | "confirm" | "cancel";
 
-async function recordEvent(tx: Pick<typeof db, "insert">, requestId: string, action: Event, actorUserId: string, reason: string): Promise<void> {
+async function recordEvent(tx: Pick<typeof db, "insert">, requestId: string, action: Event, actorUserId: string, reason: string | null): Promise<void> {
   await tx.insert(clubDeletionEvents).values({ requestId, action, actorUserId, reason });
 }
 
@@ -52,7 +54,7 @@ async function loadRequest(id: string): Promise<ClubDeletionRequestRow> {
 // --- read model -----------------------------------------------------------------------------------------------------------
 
 export function shapeRequest(row: ClubDeletionRequestRow, extra: { clubName: string | null; protocolId: string | null; counts: { members: number; files: number } | null }, now = new Date()) {
-  const running = row.status === "deleting";
+  const running = row.status === "deleting" || (row.status === "requested" && row.scheduledFor.getTime() <= now.getTime());
   return {
     id: row.id,
     clubId: row.clubId,
@@ -68,8 +70,8 @@ export function shapeRequest(row: ClubDeletionRequestRow, extra: { clubName: str
     attempts: row.attempts,
     lastError: row.lastError,
     nextAttemptAt: row.nextAttemptAt,
-    // "hängt": the job failed at least once and has not finished (the error text names the step's class of problem, never data).
-    stuck: running && (row.lastError !== null || (row.lockedUntil !== null && row.lockedUntil.getTime() < now.getTime() - 60 * 60_000)),
+    // Due or running, and the last run failed or its process is gone (error: step, class and code, never data). `expedite` restarts it.
+    stuck: running && (row.lastError !== null || (row.lockedUntil !== null && row.lockedUntil.getTime() < now.getTime() - STUCK_AFTER_MS)),
     protocolId: extra.protocolId,
     counts: extra.counts,
   };
@@ -144,24 +146,24 @@ export async function deletionDetail(id: string, now = new Date()) {
 
 // --- actions on a request -------------------------------------------------------------------------------------------------
 
-/** Run now. Only a request that has not started yet (`requested` / `on_hold`); a running one is already on its way. */
+/**
+ * Run now instead of waiting for the date, or restart: a deletion that is due or already `deleting` but has no runner (its process was
+ * killed, its job is dead) continues at once. Only a live runner answers `409 deletion_running`. `hold` waits for the release first.
+ */
 export async function expediteDeletion(id: string, actorId: string, reason: string, now = new Date()): Promise<ClubDeletionRequestRow> {
-  const row = await db.transaction(async (tx) => {
-    const [updated] = await tx
-      .update(clubDeletionRequests)
-      .set({ status: "requested", scheduledFor: now })
-      .where(and(eq(clubDeletionRequests.id, id), inArray(clubDeletionRequests.status, ["requested", "on_hold"])))
-      .returning();
-    if (!updated) {
-      const current = await loadRequest(id);
-      throw new ConflictError("The deletion is already running or finished", { details: { code: current.status === "deleting" ? "deletion_running" : "deletion_not_open" } });
-    }
+  return db.transaction(async (tx) => {
+    const [current] = await tx.select().from(clubDeletionRequests).where(eq(clubDeletionRequests.id, id)).for("update");
+    if (!current) throw new NotFoundError("Deletion request not found");
+    if (!["requested", "on_hold", "deleting"].includes(current.status)) throw new ConflictError("The deletion is already finished", { details: { code: "deletion_not_open" } });
+    const leased = current.lockedUntil !== null && current.lockedUntil.getTime() > now.getTime();
+    if (leased) throw new ConflictError("The deletion is already running", { details: { code: "deletion_running" } });
+    const set = current.status === "deleting" ? { nextAttemptAt: null } : { status: "requested", scheduledFor: now, nextAttemptAt: null };
+    const [updated] = await tx.update(clubDeletionRequests).set(set).where(eq(clubDeletionRequests.id, id)).returning();
+    await ensureDeletionJob(id, { pull: true, tx });
     await recordEvent(tx, id, "expedite", actorId, reason);
     await writeAudit(tx, { eventType: "admin.club_deletion_expedite", subjectId: id, clubId: null, actorUserId: actorId, payload: { requestId: id } });
-    return updated;
+    return updated!;
   });
-  await enqueueDeletionExecute(id);
-  return row;
 }
 
 export async function holdDeletion(id: string, actorId: string, reason: string): Promise<ClubDeletionRequestRow> {

@@ -200,10 +200,10 @@ describe("club deletion job end to end (Wave 18 B4)", () => {
           if (step === "files") throw new Error("simulated crash");
         },
       }),
-    ).rejects.toThrow("simulated crash");
+    ).rejects.toThrow("step files: Error");
     const [mid] = await db.select().from(clubDeletionRequests).where(eq(clubDeletionRequests.id, requestId));
     expect(mid).toMatchObject({ status: "deleting", step: "files", attempts: 1 });
-    expect(mid!.lastError).toContain("simulated crash");
+    expect(mid!.lastError).toBe("step files: Error"); // class and step only, no message
     expect(mid!.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now());
     expect(mid!.snapshot).toMatchObject({ clubName: opts.clubName, memberCount: memberCountBefore });
     // The files are gone already, the club is still there and locked for everybody.
@@ -330,12 +330,12 @@ describe("club deletion job: resume and cancel (Wave 18 B4)", () => {
             }
           },
         }),
-      ).rejects.toThrow(`crash after ${step}`);
+      ).rejects.toThrow(`step ${step}: Error`);
       expect(crashed).toBe(true);
       const [mid] = await db.select().from(clubDeletionRequests).where(eq(clubDeletionRequests.id, c.requestId));
       // The last step is persisted inside the final transaction: a crash right after it finds the request already deleted.
       expect(mid!.status).toBe(step === "finalize" ? "deleted" : "deleting");
-      expect(mid!.attempts).toBe(step === "finalize" ? 0 : 1);
+      expect(mid!.attempts).toBe(1); // counted when the run starts
       if (step !== "finalize") expect(mid!.step).toBe(step);
 
       await runClubDeletion(c.requestId);
@@ -383,7 +383,7 @@ describe("club deletion job: resume and cancel (Wave 18 B4)", () => {
   it("only one runner at a time holds the lease", async () => {
     const c = await smallClub("lease");
     await db.update(clubDeletionRequests).set({ lockedUntil: new Date(Date.now() + 60_000) }).where(eq(clubDeletionRequests.id, c.requestId));
-    expect(await runClubDeletion(c.requestId)).toBe("skipped");
+    expect(await runClubDeletion(c.requestId)).toBe("busy");
     await db.update(clubDeletionRequests).set({ lockedUntil: new Date(Date.now() - 1000) }).where(eq(clubDeletionRequests.id, c.requestId));
     expect(await runClubDeletion(c.requestId)).toBe("done");
   });

@@ -204,15 +204,15 @@ describe("admin club deletions (Wave 18 B7)", () => {
     });
 
     it("lists the open request with step, attempts, last error and stuck; the internal reason of the owner is not shown", async () => {
-      await db.update(clubDeletionRequests).set({ status: "deleting", step: "files", attempts: 2, lastError: "Error: disk full", snapshot: { clubName: "x", slugHash: "h", memberCount: 4, fileCount: 9, ownerUserIds: [] } }).where(eq(clubDeletionRequests.id, requestId));
+      await db.update(clubDeletionRequests).set({ status: "deleting", step: "files", attempts: 2, lastError: "step restrict: Error ENOSPC", lockedUntil: new Date(Date.now() + 60_000), snapshot: { clubName: "x", slugHash: "h", memberCount: 4, fileCount: 9, ownerUserIds: [] } }).where(eq(clubDeletionRequests.id, requestId));
       const list = (await json(await call(admin1, "/admin/club-deletions"))).data;
       const item = list.requests.find((r: { id: string }) => r.id === requestId);
-      expect(item).toMatchObject({ status: "deleting", step: "files", attempts: 2, lastError: "Error: disk full", stuck: true, clubName: club ? expect.any(String) : null, hasReason: true, counts: { members: 4, files: 9 }, origin: "owner" });
+      expect(item).toMatchObject({ status: "deleting", step: "files", attempts: 2, lastError: "step restrict: Error ENOSPC", stuck: true, clubName: club ? expect.any(String) : null, hasReason: true, counts: { members: 4, files: 9 }, origin: "owner" });
       expect(JSON.stringify(list)).not.toContain("interne Notiz");
       // A hold of a running deletion is refused.
       expect((await json(await call(admin1, `/admin/club-deletions/${requestId}/hold`, { method: "POST", body: { reason: REASON } }))).error.details.code).toBe("deletion_not_holdable");
       expect((await json(await call(admin1, `/admin/club-deletions/${requestId}/expedite`, { method: "POST", body: { reason: REASON } }))).error.details.code).toBe("deletion_running");
-      await db.update(clubDeletionRequests).set({ status: "requested", step: null, attempts: 0, lastError: null, snapshot: null }).where(eq(clubDeletionRequests.id, requestId));
+      await db.update(clubDeletionRequests).set({ status: "requested", step: null, attempts: 0, lastError: null, snapshot: null, lockedUntil: null }).where(eq(clubDeletionRequests.id, requestId));
     });
 
     it("expedites with a reason: the date is now, the job is queued, everything is recorded", async () => {
@@ -220,7 +220,7 @@ describe("admin club deletions (Wave 18 B7)", () => {
       expect(res.status).toBe(202);
       const data = (await json(res)).data;
       expect(new Date(data.scheduledFor).getTime()).toBeLessThanOrEqual(Date.now());
-      expect(await db.select().from(jobs).where(eq(jobs.dedupeKey, `club_deletion_execute:${requestId}`))).toHaveLength(1);
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${requestId}:%`))).toHaveLength(1);
       expect(data.events.at(-1)).toMatchObject({ action: "expedite", reason: REASON, actor: { userId: admin2.userId } });
       // Audit: ids only, no club id, no free text.
       const trail = await db.select().from(auditLog).where(and(eq(auditLog.subjectId, requestId), like(auditLog.eventType, "admin.club_deletion_%")));

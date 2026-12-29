@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 
 import { member, organization, session } from "../auth/auth-schema.js";
@@ -20,13 +22,15 @@ import type { JobContext } from "./jobs/registry.js";
 import { logger } from "./logger.js";
 import { purgeClubMedia, purgeMediaKeys } from "./media.js";
 import { isOwnerRole } from "./member-protection.js";
+import { CodedError, safeErrorSummary } from "./safe-error.js";
 
 /**
  * The deletion job (Wave 18 B4): executes a due `club_deletion_requests` row. Every step is idempotent and resumable: the request
- * stores the last COMPLETED step (`step`), the failed attempts (`attempts`), the last error class + message (`last_error`, never
- * data) and the earliest next try (`next_attempt_at`, exponential backoff). While the job runs the status is `deleting`: the club is
- * unreachable for everybody except the platform (`middleware/deletion-gate.ts`). One runner per request through a lease
- * (`locked_until`). The order is the one of the plan (§4); the tombstone is written BEFORE the audit trail of the club is erased.
+ * stores the last COMPLETED step (`step`), the started runs (`attempts`), the failed step with error class and code (`last_error`,
+ * never a message: it could carry data) and the earliest next try (`next_attempt_at`, exponential backoff). While the job runs the
+ * status is `deleting`: the club is unreachable for its members (`middleware/deletion-gate.ts`). One runner per request through a
+ * lease (`locked_until`, owned by `lock_token`, renewed while the runner lives). The order is the one of the plan (§4); the tombstone
+ * is written BEFORE the audit trail of the club is erased.
  *
  *   lock -> jobs -> files -> restrict -> tombstone -> audit -> registration -> organization -> finalize
  *
@@ -43,7 +47,8 @@ export function slugReservationMonths(): number {
   return Number.isFinite(n) && n >= 1 ? Math.min(60, Math.floor(n)) : 12;
 }
 
-const LEASE_MS = 10 * 60_000;
+export const LEASE_MS = 10 * 60_000;
+const HEARTBEAT_MS = 60_000;
 const BACKOFF_BASE_MS = 60_000;
 const BACKOFF_MAX_MS = 60 * 60_000;
 /** Attempts of one queue job for the execution (the sweeper starts another job when they are used up). */
@@ -83,39 +88,77 @@ export const RESTRICT_TABLES: Readonly<Record<string, string>> = {
 
 // --- helpers ----------------------------------------------------------------------------------------------------------------
 
-const describeError = (err: unknown): string => (err instanceof Error ? `${err.name}: ${err.message}` : String(err)).replace(/\s+/g, " ").slice(0, 500);
-
 const stepIndex = (step: string | null): number => (step === null ? -1 : DELETION_STEPS.indexOf(step as DeletionStep));
 
-async function renewLease(id: string): Promise<void> {
-  await db.update(clubDeletionRequests).set({ lockedUntil: new Date(Date.now() + LEASE_MS) }).where(eq(clubDeletionRequests.id, id));
+/** Another runner (or nobody) owns the request now: this one stops at once and touches no state. */
+class LeaseLostError extends Error {
+  constructor() {
+    super("lease_lost");
+    this.name = "LeaseLostError";
+  }
+}
+
+/** The error the queue sees and stores: step, class and code only (see `safe-error.ts`). */
+export class ClubDeletionStepError extends Error {
+  constructor(summary: string) {
+    super(summary);
+    this.name = "ClubDeletionStepError";
+  }
+}
+
+type RequestPatch = Partial<typeof clubDeletionRequests.$inferInsert>;
+
+/** The request as its current runner owns it. */
+const ownedBy = (req: ClubDeletionRequestRow) =>
+  and(eq(clubDeletionRequests.id, req.id), eq(clubDeletionRequests.lockToken, req.lockToken ?? ""), inArray(clubDeletionRequests.status, ["requested", "deleting"]));
+
+/** Writes to the request only while this runner still holds the lease; otherwise `LeaseLostError`. */
+async function patchOwned(req: ClubDeletionRequestRow, set: RequestPatch, executor: Pick<typeof db, "update"> = db): Promise<ClubDeletionRequestRow> {
+  const [row] = await executor.update(clubDeletionRequests).set(set).where(ownedBy(req)).returning();
+  if (!row) throw new LeaseLostError();
+  return row;
+}
+
+/** Gives the lease back, whatever the status is; false if it belongs to another runner by now. */
+async function release(req: ClubDeletionRequestRow): Promise<boolean> {
+  const rows = await db
+    .update(clubDeletionRequests)
+    .set({ lockedUntil: null, lockToken: null })
+    .where(and(eq(clubDeletionRequests.id, req.id), eq(clubDeletionRequests.lockToken, req.lockToken ?? "")))
+    .returning({ id: clubDeletionRequests.id });
+  return rows.length > 0;
+}
+
+async function renewLease(req: ClubDeletionRequestRow): Promise<void> {
+  await patchOwned(req, { lockedUntil: new Date(Date.now() + LEASE_MS) });
 }
 
 // --- steps ------------------------------------------------------------------------------------------------------------------
 
-/** Step 1: snapshot of the counts and hashes the job needs after the club is gone, status `deleting`, sessions / push tokens / feed tokens. */
-async function stepLock(req: ClubDeletionRequestRow): Promise<boolean> {
+/**
+ * Step 1: snapshot of the counts and hashes the job needs after the club is gone, status `deleting`, sessions / push tokens / feed
+ * tokens. Snapshot and status change in ONE conditional statement: a cancel or hold that won the race leaves 0 rows, the job stops
+ * and a cancelled request never keeps a snapshot.
+ */
+async function stepLock(req: ClubDeletionRequestRow, now: Date): Promise<boolean> {
   const clubId = req.clubId;
   const [org] = await db.select({ name: organization.name, slug: organization.slug }).from(organization).where(eq(organization.id, clubId)).limit(1);
-  if (!org) throw new Error("club_not_found");
-  if (!req.snapshot) {
-    const [members] = await db.select({ n: sql<number>`count(*)::int` }).from(clubMembers).where(eq(clubMembers.clubId, clubId));
-    const [files] = await db.select({ n: sql<number>`count(*)::int` }).from(mediaFiles).where(and(eq(mediaFiles.clubId, clubId), isNull(mediaFiles.deletedAt)));
-    const accounts = await db.select({ userId: member.userId, role: member.role }).from(member).where(eq(member.organizationId, clubId));
-    const snapshot: DeletionSnapshot = {
-      clubName: org.name,
-      slugHash: sha256Hex(org.slug),
-      memberCount: members?.n ?? 0,
-      fileCount: files?.n ?? 0,
-      ownerUserIds: accounts.filter((a) => isOwnerRole(a.role)).map((a) => a.userId),
-    };
-    await db.update(clubDeletionRequests).set({ snapshot }).where(eq(clubDeletionRequests.id, req.id));
-  }
-  // The decisive switch: from here on the club is unreachable. A cancel that won the race leaves 0 rows and the job stops.
+  if (!org) throw new CodedError("club_not_found");
+  const [members] = await db.select({ n: sql<number>`count(*)::int` }).from(clubMembers).where(eq(clubMembers.clubId, clubId));
+  const [files] = await db.select({ n: sql<number>`count(*)::int` }).from(mediaFiles).where(and(eq(mediaFiles.clubId, clubId), isNull(mediaFiles.deletedAt)));
+  const accounts = await db.select({ userId: member.userId, role: member.role }).from(member).where(eq(member.organizationId, clubId));
+  const snapshot: DeletionSnapshot = req.snapshot ?? {
+    clubName: org.name,
+    slugHash: sha256Hex(org.slug),
+    memberCount: members?.n ?? 0,
+    fileCount: files?.n ?? 0,
+    ownerUserIds: accounts.filter((a) => isOwnerRole(a.role)).map((a) => a.userId),
+  };
+  // The decisive switch: from here on the club is unreachable.
   const switched = await db
     .update(clubDeletionRequests)
-    .set({ status: "deleting" })
-    .where(and(eq(clubDeletionRequests.id, req.id), inArray(clubDeletionRequests.status, ["requested", "deleting"])))
+    .set({ status: "deleting", snapshot })
+    .where(and(ownedBy(req), sql`${clubDeletionRequests.scheduledFor} <= ${now}`))
     .returning({ id: clubDeletionRequests.id });
   if (switched.length === 0) return false;
   // Sessions that work inside this club end; people with a second club sign in again and see only that one.
@@ -151,7 +194,7 @@ async function stepJobs(req: ClubDeletionRequestRow): Promise<void> {
 
 /** Step 3: every file (disk and registry), the archive ZIPs and their rows. */
 async function stepFiles(req: ClubDeletionRequestRow): Promise<void> {
-  await purgeClubMedia(req.clubId, () => renewLease(req.id));
+  await purgeClubMedia(req.clubId, () => renewLease(req));
   await db.delete(clubArchiveExports).where(eq(clubArchiveExports.clubId, req.clubId));
 }
 
@@ -172,13 +215,13 @@ async function stepRestrict(req: ClubDeletionRequestRow): Promise<void> {
     if (removed.length === 0) break;
   }
   const [left] = await db.select({ n: sql<number>`count(*)::int` }).from(documentFolders).where(eq(documentFolders.clubId, clubId));
-  if ((left?.n ?? 0) > 0) throw new Error("document_folders_not_empty");
+  if ((left?.n ?? 0) > 0) throw new CodedError("document_folders_not_empty");
 }
 
 /** Step 5: the tombstone (deletion log): counts and hashes only. Idempotent through the unique request id. */
 async function stepTombstone(req: ClubDeletionRequestRow): Promise<void> {
   const snap = req.snapshot;
-  if (!snap) throw new Error("snapshot_missing");
+  if (!snap) throw new CodedError("snapshot_missing");
   await db
     .insert(deletedClubs)
     .values({ slugHash: snap.slugHash, requestId: req.id, memberCount: snap.memberCount, fileCount: snap.fileCount, requestedByHash: req.requestedBy ? sha256Hex(req.requestedBy) : null })
@@ -192,7 +235,7 @@ async function stepAudit(req: ClubDeletionRequestRow): Promise<void> {
       DELETE FROM audit_log WHERE id IN (
         SELECT id FROM audit_log WHERE club_id = ${req.clubId} OR subject_id = ${req.clubId} LIMIT 5000)`);
     if ((result.rowCount ?? 0) < 5000) break;
-    await renewLease(req.id);
+    await renewLease(req);
   }
 }
 
@@ -232,12 +275,12 @@ async function stepOrganization(req: ClubDeletionRequestRow): Promise<void> {
 /** Step 9: slug reservation, confirmation to the owner(s), final state, the working snapshot is dropped. */
 async function stepFinalize(req: ClubDeletionRequestRow): Promise<void> {
   const snap = req.snapshot;
-  if (!snap) throw new Error("snapshot_missing");
+  if (!snap) throw new CodedError("snapshot_missing");
   const now = new Date();
   const until = new Date(now);
   until.setUTCMonth(until.getUTCMonth() + slugReservationMonths());
   const [tomb] = await db.select({ id: deletedClubs.id }).from(deletedClubs).where(eq(deletedClubs.requestId, req.id)).limit(1);
-  if (!tomb) throw new Error("tombstone_missing");
+  if (!tomb) throw new CodedError("tombstone_missing");
   // The confirmation needs the snapshot (name, owners): queued as a job in the same transaction that clears it.
   await db.transaction(async (tx) => {
     await tx
@@ -246,10 +289,7 @@ async function stepFinalize(req: ClubDeletionRequestRow): Promise<void> {
       .onConflictDoUpdate({ target: slugReservations.slugHash, set: { until } });
     await tx.update(deletedClubs).set({ deletedAt: now }).where(eq(deletedClubs.id, tomb.id));
     await enqueue({ type: "club_deletion_notify", payload: { requestId: req.id, kind: "confirmation", clubName: snap.clubName, ownerUserIds: snap.ownerUserIds, protocolId: tomb.id, deletedAt: now.toISOString() }, dedupeKey: `club_deletion_notify:${req.id}:confirmation` }, tx);
-    await tx
-      .update(clubDeletionRequests)
-      .set({ status: "deleted", step: "finalize", executedAt: now, reason: null, snapshot: null, lastError: null, lockedUntil: null, nextAttemptAt: null })
-      .where(eq(clubDeletionRequests.id, req.id));
+    await patchOwned(req, { status: "deleted", step: "finalize", executedAt: now, reason: null, snapshot: null, lastError: null, lockedUntil: null, lockToken: null, nextAttemptAt: null }, tx);
     await writeAudit(tx, { eventType: "club_deletion.execute", subjectId: req.id, clubId: null, actorUserId: null, payload: { requestId: req.id, memberCount: snap.memberCount, fileCount: snap.fileCount } });
   });
 }
@@ -262,95 +302,131 @@ export interface RunOptions {
   now?: Date;
 }
 
-export type RunOutcome = "done" | "skipped" | "cancelled";
+/**
+ * `done` | `skipped` (not due, held, cancelled or already done) | `cancelled` (a cancel / hold won against the first step) |
+ * `busy` (another runner holds the lease).
+ */
+export type RunOutcome = "done" | "skipped" | "cancelled" | "busy";
+
+async function runStep(step: DeletionStep, req: ClubDeletionRequestRow, now: Date): Promise<boolean> {
+  switch (step) {
+    case "lock":
+      return stepLock(req, now);
+    case "jobs":
+      await stepJobs(req);
+      return true;
+    case "files":
+      await stepFiles(req);
+      return true;
+    case "restrict":
+      await stepRestrict(req);
+      return true;
+    case "tombstone":
+      await stepTombstone(req);
+      return true;
+    case "audit":
+      await stepAudit(req);
+      return true;
+    case "registration":
+      await stepRegistration(req);
+      return true;
+    case "organization":
+      await stepOrganization(req);
+      return true;
+    case "finalize":
+      await stepFinalize(req);
+      return true;
+  }
+}
 
 /**
- * Runs (or resumes) the deletion of a request. `skipped`: not due, held, cancelled, already done or another runner holds the lease.
- * On a failing step the error is recorded (`last_error`, `attempts`, `next_attempt_at`) and rethrown, so the queue retries with its
- * own backoff while the sweeper (`club_deletion_sweep`) restarts a job that went `dead`.
+ * Runs (or resumes) the deletion of a request. The run is counted (`attempts`) when the lease is taken, so a killed process counts
+ * too. On a failing step the summary is recorded and a sanitised error is thrown: the queue retries with its own backoff, and the
+ * sweeper (`club_deletion_sweep`) starts a new job when that one went `dead`.
  */
 export async function runClubDeletion(requestId: string, options: RunOptions = {}): Promise<RunOutcome> {
   const now = options.now ?? new Date();
-  const leaseUntil = new Date(now.getTime() + LEASE_MS);
+  const due = and(eq(clubDeletionRequests.id, requestId), inArray(clubDeletionRequests.status, ["requested", "deleting"]), sql`${clubDeletionRequests.scheduledFor} <= ${now}`);
   // Acquire: due (or running), not held, nobody else holds a valid lease.
   const [acquired] = await db
     .update(clubDeletionRequests)
-    .set({ lockedUntil: leaseUntil })
-    .where(
-      and(
-        eq(clubDeletionRequests.id, requestId),
-        inArray(clubDeletionRequests.status, ["requested", "deleting"]),
-        sql`${clubDeletionRequests.scheduledFor} <= ${now}`,
-        or(isNull(clubDeletionRequests.lockedUntil), lt(clubDeletionRequests.lockedUntil, now)),
-      ),
-    )
+    .set({ lockedUntil: new Date(now.getTime() + LEASE_MS), lockToken: randomUUID(), attempts: sql`${clubDeletionRequests.attempts} + 1` })
+    .where(and(due, or(isNull(clubDeletionRequests.lockedUntil), lt(clubDeletionRequests.lockedUntil, now))))
     .returning();
-  if (!acquired) return "skipped";
+  if (!acquired) {
+    const [other] = await db.select({ id: clubDeletionRequests.id }).from(clubDeletionRequests).where(due).limit(1);
+    return other ? "busy" : "skipped";
+  }
 
   let req = acquired;
+  let step: DeletionStep = "lock";
+  // A long step (thousands of files, a big cascade) must not outlive its lease; a killed process stops renewing.
+  const heartbeat = setInterval(() => void renewLease(acquired).catch(() => undefined), HEARTBEAT_MS);
+  heartbeat.unref?.();
   try {
-    for (const step of DELETION_STEPS) {
+    for (step of DELETION_STEPS) {
       if (stepIndex(req.step) >= stepIndex(step)) continue;
-      switch (step) {
-        case "lock":
-          if (!(await stepLock(req))) {
-            await db.update(clubDeletionRequests).set({ lockedUntil: null }).where(eq(clubDeletionRequests.id, req.id));
-            return "cancelled";
-          }
-          break;
-        case "jobs":
-          await stepJobs(req);
-          break;
-        case "files":
-          await stepFiles(req);
-          break;
-        case "restrict":
-          await stepRestrict(req);
-          break;
-        case "tombstone":
-          await stepTombstone(req);
-          break;
-        case "audit":
-          await stepAudit(req);
-          break;
-        case "registration":
-          await stepRegistration(req);
-          break;
-        case "organization":
-          await stepOrganization(req);
-          break;
-        case "finalize":
-          await stepFinalize(req);
-          break;
+      await renewLease(req);
+      if (!(await runStep(step, req, now))) {
+        await release(req);
+        return "cancelled";
       }
-      if (step !== "finalize") {
-        // The snapshot is read again after the lock step stored it.
-        const [next] = await db.update(clubDeletionRequests).set({ step, lastError: null, lockedUntil: new Date(Date.now() + LEASE_MS) }).where(eq(clubDeletionRequests.id, req.id)).returning();
-        if (next) req = next;
-      }
+      // `patchOwned` returns the fresh row (the snapshot stored by the lock step).
+      if (step !== "finalize") req = await patchOwned(req, { step, lastError: null, lockedUntil: new Date(Date.now() + LEASE_MS) });
       await options.afterStep?.(step);
     }
     return "done";
   } catch (err) {
-    const attempts = req.attempts + 1;
-    const message = describeError(err);
+    if (err instanceof LeaseLostError) {
+      // Still our token: the request was held or cancelled before the first step switched it. Otherwise another runner owns it.
+      if (await release(req)) return "cancelled";
+      logger.warn({ requestId: req.id, step }, "[club-deletion] lease lost, another runner continues");
+      return "busy";
+    }
+    const summary = `step ${step}: ${safeErrorSummary(err)}`;
     await db
       .update(clubDeletionRequests)
-      .set({ attempts: sql`${clubDeletionRequests.attempts} + 1`, lastError: message, lockedUntil: null, nextAttemptAt: new Date(Date.now() + deletionBackoffMs(attempts)) })
-      .where(and(eq(clubDeletionRequests.id, req.id), inArray(clubDeletionRequests.status, ["requested", "deleting"])));
-    logger.error({ requestId: req.id, step: req.step, attempts, error: message }, "[club-deletion] step failed");
-    throw err;
+      .set({ lastError: summary, lockedUntil: null, lockToken: null, nextAttemptAt: new Date(Date.now() + deletionBackoffMs(req.attempts)) })
+      .where(ownedBy(req));
+    logger.error({ requestId: req.id, step, attempts: req.attempts, error: summary }, "[club-deletion] step failed");
+    throw new ClubDeletionStepError(summary);
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
-/** Queue handler of `club_deletion_execute` (payload: the request id only). */
+/** Queue handler of `club_deletion_execute` (payload: the request id only). A run that met a foreign lease schedules itself again for its end. */
 export async function handleClubDeletionExecute(job: JobContext): Promise<void> {
   const requestId = job.payload.requestId;
   if (typeof requestId !== "string") return;
-  await runClubDeletion(requestId);
+  if ((await runClubDeletion(requestId)) !== "busy") return;
+  const [row] = await db.select({ lockedUntil: clubDeletionRequests.lockedUntil }).from(clubDeletionRequests).where(eq(clubDeletionRequests.id, requestId)).limit(1);
+  await ensureDeletionJob(requestId, { runAt: new Date(Math.max(Date.now(), row?.lockedUntil?.getTime() ?? 0) + 1000) });
 }
 
-/** Schedules the execution; the dedupe key makes it safe to call from the sweeper, the platform expedite and tests. */
-export async function enqueueDeletionExecute(requestId: string, suffix = ""): Promise<void> {
-  await enqueue({ type: CLUB_DELETION_EXECUTE_JOB_TYPE, payload: { requestId }, dedupeKey: `${CLUB_DELETION_EXECUTE_JOB_TYPE}:${requestId}${suffix}`, maxAttempts: EXECUTE_JOB_MAX_ATTEMPTS });
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/**
+ * Makes sure ONE job waits for this request; returns whether a new one was created. Finished (`done`) and `dead` jobs never block a new
+ * one: the key is unique per run (`<request>:<attempts>:<time>`), the advisory lock keeps parallel callers from creating two, and the
+ * lease of the request guarantees a single runner in any case. `pull`: an already waiting job runs now instead of after its backoff.
+ */
+export async function ensureDeletionJob(requestId: string, options: { runAt?: Date; pull?: boolean; tx?: Transaction } = {}): Promise<boolean> {
+  const work = async (tx: Transaction): Promise<boolean> => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`club-deletion-job:${requestId}`}, 0))`);
+    const waiting = and(eq(jobs.type, CLUB_DELETION_EXECUTE_JOB_TYPE), sql`${jobs.payload}->>'requestId' = ${requestId}`, inArray(jobs.status, ["queued", "failed"]));
+    const [existing] = await tx.select({ id: jobs.id }).from(jobs).where(waiting).limit(1);
+    if (existing) {
+      if (options.pull) await tx.update(jobs).set({ runAt: sql`least(${jobs.runAt}, now())` }).where(waiting);
+      return false;
+    }
+    const [row] = await tx.select({ attempts: clubDeletionRequests.attempts }).from(clubDeletionRequests).where(eq(clubDeletionRequests.id, requestId)).limit(1);
+    if (!row) return false;
+    const { created } = await enqueue(
+      { type: CLUB_DELETION_EXECUTE_JOB_TYPE, payload: { requestId }, runAt: options.runAt, dedupeKey: `${CLUB_DELETION_EXECUTE_JOB_TYPE}:${requestId}:${row.attempts}:${Date.now()}`, maxAttempts: EXECUTE_JOB_MAX_ATTEMPTS },
+      tx,
+    );
+    return created;
+  };
+  return options.tx ? work(options.tx) : db.transaction(work);
 }

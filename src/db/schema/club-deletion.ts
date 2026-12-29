@@ -35,6 +35,8 @@ export const clubDeletionRequests = pgTable(
     origin: text("origin").notNull().default("owner"),
     // Lease of the deletion job (one runner per request) and the earliest next try after a failed step (backoff).
     lockedUntil: timestamp("locked_until", { withTimezone: true }),
+    // Random token of the runner that holds the lease: only it may renew, persist a step or release (a runner that lost the lease stops).
+    lockToken: text("lock_token"),
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
     // What the job has to carry across the deletion of the organization (counts, hashes, the name for the confirmation mail); cleared when done.
     snapshot: jsonb("snapshot").$type<DeletionSnapshot>(),
@@ -55,8 +57,10 @@ export interface DeletionSnapshot {
   slugHash: string;
   memberCount: number;
   fileCount: number;
-  /** Accounts of the owners at the start: they get the reminders and the confirmation e-mail. */
+  /** Accounts of the owners at the start: they get the confirmation e-mail. */
   ownerUserIds: string[];
+  /** Founding applications of the club (the approved one and earlier rejected ones); their storage prefixes are checked again at the end. */
+  registrationIds?: string[];
 }
 
 /**
@@ -93,7 +97,8 @@ export const clubDeletionProposals = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     clubId: text("club_id").notNull(),
     proposedBy: text("proposed_by").references(() => user.id, { onDelete: "set null" }),
-    reason: text("reason").notNull(),
+    // Free text of the admin; mandatory in the API, cleared when the deletion is done, cancelled or the proposal is refused.
+    reason: text("reason"),
     status: text("status").notNull().default("pending"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),

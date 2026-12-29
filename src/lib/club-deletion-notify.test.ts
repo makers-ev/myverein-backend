@@ -160,26 +160,27 @@ describe("club deletion notices (Wave 18 B6)", () => {
       await db.update(clubDeletionRequests).set({ scheduledFor: new Date(Date.now() - 1000) }).where(eq(clubDeletionRequests.id, id));
       await runClubDeletionSweep();
       await runClubDeletionSweep();
-      const started = await db.select().from(jobs).where(eq(jobs.dedupeKey, `club_deletion_execute:${id}`));
+      const started = await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${id}:0:%`));
       expect(started).toHaveLength(1);
       expect(started[0]).toMatchObject({ type: "club_deletion_execute", payload: { requestId: id }, maxAttempts: 10 });
 
       await db.update(clubDeletionRequests).set({ status: "on_hold" }).where(eq(clubDeletionRequests.id, id));
-      const held = await runClubDeletionSweep();
-      expect(held.started).toBeGreaterThanOrEqual(0);
+      await runClubDeletionSweep();
       expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${id}%`))).toHaveLength(1);
 
-      // Running, a failure recorded, lease gone, backoff over: a fresh job under a new key.
+      // Running, a failure recorded, lease gone, backoff over, the first job finished: a fresh job under a new key.
+      await db.update(jobs).set({ status: "done", finishedAt: new Date() }).where(like(jobs.dedupeKey, `club_deletion_execute:${id}%`));
       await db.update(clubDeletionRequests).set({ status: "deleting", attempts: 2, lastError: "Error: x", lockedUntil: new Date(Date.now() - 1000), nextAttemptAt: new Date(Date.now() - 1000) }).where(eq(clubDeletionRequests.id, id));
       await runClubDeletionSweep();
-      expect(await db.select().from(jobs).where(eq(jobs.dedupeKey, `club_deletion_execute:${id}:2`))).toHaveLength(1);
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${id}:2:%`))).toHaveLength(1);
       // Lease still valid or backoff running: not restarted.
       await db.update(clubDeletionRequests).set({ attempts: 3, lockedUntil: new Date(Date.now() + 60_000) }).where(eq(clubDeletionRequests.id, id));
+      await db.update(jobs).set({ status: "done", finishedAt: new Date() }).where(like(jobs.dedupeKey, `club_deletion_execute:${id}%`));
       await runClubDeletionSweep();
-      expect(await db.select().from(jobs).where(eq(jobs.dedupeKey, `club_deletion_execute:${id}:3`))).toHaveLength(0);
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${id}:3:%`))).toHaveLength(0);
       await db.update(clubDeletionRequests).set({ attempts: 4, lockedUntil: null, nextAttemptAt: new Date(Date.now() + 60_000) }).where(eq(clubDeletionRequests.id, id));
       await runClubDeletionSweep();
-      expect(await db.select().from(jobs).where(eq(jobs.dedupeKey, `club_deletion_execute:${id}:4`))).toHaveLength(0);
+      expect(await db.select().from(jobs).where(like(jobs.dedupeKey, `club_deletion_execute:${id}:4:%`))).toHaveLength(0);
       await db.update(clubDeletionRequests).set({ status: "requested", attempts: 0, lastError: null, lockedUntil: null, nextAttemptAt: null }).where(eq(clubDeletionRequests.id, id));
     });
   });
