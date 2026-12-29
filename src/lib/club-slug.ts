@@ -1,8 +1,11 @@
-import { like, or, eq } from "drizzle-orm";
+import { createHash } from "node:crypto";
+
+import { and, eq, gt, like, or } from "drizzle-orm";
 
 import { organization } from "../auth/auth-schema.js";
 import type { db } from "../db/client.js";
-import { ValidationError } from "./errors.js";
+import { slugReservations } from "../db/schema/club-deletion.js";
+import { ConflictError, ValidationError } from "./errors.js";
 import type { DbTransaction } from "./member-number.js";
 
 /**
@@ -144,6 +147,20 @@ export function pickFreeSlug(base: string, taken: ReadonlySet<string>): string {
   }
 }
 
+/** SHA-256 of a slug: the form in which the deletion log and the reservation know it (never the slug itself). */
+export const slugHash = (slug: string): string => createHash("sha256").update(slug, "utf8").digest("hex");
+
+/** Wave 18 D6: the slug of a deleted club stays reserved (`slug_reservations`, 12 months), nobody can found a club under the old address. */
+export async function isSlugReserved(executor: SlugExecutor, slug: string, now: Date = new Date()): Promise<boolean> {
+  const [row] = await executor.select({ h: slugReservations.slugHash }).from(slugReservations).where(and(eq(slugReservations.slugHash, slugHash(slug)), gt(slugReservations.until, now))).limit(1);
+  return row !== undefined;
+}
+
+/** `409 slug_reserved` for an explicitly chosen slug that belongs to a deleted club. */
+export async function assertSlugNotReserved(executor: SlugExecutor, slug: string): Promise<void> {
+  if (await isSlugReserved(executor, slug)) throw new ConflictError("This slug is reserved", { details: { code: "slug_reserved" } });
+}
+
 /**
  * First free slug for `base` against `organization.slug`. This is a
  * best-effort read: two concurrent callers can still pick the same value, so
@@ -156,5 +173,12 @@ export async function uniqueClubSlug(executor: SlugExecutor, base: string): Prom
     .select({ slug: organization.slug })
     .from(organization)
     .where(or(eq(organization.slug, base), like(organization.slug, `${prefix.replace(/[%_\\]/g, "\\$&")}-%`)));
-  return pickFreeSlug(base, new Set(rows.map((r) => r.slug)));
+  const taken = new Set(rows.map((r) => r.slug));
+  // A reserved slug (deleted club, Wave 18) counts as taken; the loop is bounded, a name can hardly collide with that many.
+  for (let i = 0; i < 100; i += 1) {
+    const candidate = pickFreeSlug(base, taken);
+    if (!(await isSlugReserved(executor, candidate))) return candidate;
+    taken.add(candidate);
+  }
+  return pickFreeSlug(base, taken);
 }

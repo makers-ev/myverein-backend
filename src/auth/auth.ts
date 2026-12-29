@@ -8,6 +8,7 @@ import { admin, bearer, openAPI, organization, twoFactor } from "better-auth/plu
 
 import { organization as organizationTable, user as userTable } from "./auth-schema.js";
 import { db } from "../db/client.js";
+import { isSlugReserved } from "../lib/club-slug.js";
 import { ensureConsentPurposes } from "../lib/consent-purposes.js";
 import { assertRejoinAllowed, ensureClubMember, markDetachedMembersLeft } from "../lib/club-members.js";
 import { recordKeyReturnsForRemovedAccount } from "../lib/key-returns.js";
@@ -190,6 +191,13 @@ export const auth = betterAuth({
       // registration would be left with club_id NULL. (Deleting is a platform/DB operation.)
       disableOrganizationDeletion: true,
       organizationHooks: {
+        // Wave 18 D6: the slug of a deleted club stays reserved; the last line of defence for every way a club can be created
+        // (the registration approval and the seed already pick a free slug).
+        beforeCreateOrganization: async ({ organization: data }) => {
+          if (typeof data.slug === "string" && (await isSlugReserved(db, data.slug))) {
+            throw new APIError("BAD_REQUEST", { message: "This club slug is reserved" });
+          }
+        },
         // Wave 10: every new club gets its (inactive) system consent purposes. A failure is logged, not thrown; the
         // consent routes call ensureConsentPurposes again and repair it.
         afterCreateOrganization: async ({ organization: created }) => {

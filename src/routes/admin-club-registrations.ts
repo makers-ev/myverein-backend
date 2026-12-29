@@ -20,7 +20,7 @@ import {
   transitionOf,
 } from "../lib/club-registration-notify.js";
 import { documentResponse, findDocument, isUuid, recordAdminDocumentAccess, registerKey, registerKeyMatches, shapeRegistration, shapeRegistrations } from "../lib/club-registrations.js";
-import { assertValidClubSlug, slugifyClubName, uniqueClubSlug } from "../lib/club-slug.js";
+import { assertSlugNotReserved, assertValidClubSlug, slugifyClubName, uniqueClubSlug } from "../lib/club-slug.js";
 import { ConflictError, InternalError, NotFoundError, ValidationError } from "../lib/errors.js";
 import { logger } from "../lib/logger.js";
 import { todayBerlin } from "../lib/member-lifecycle.js";
@@ -114,18 +114,24 @@ async function duplicateHintsFor(reg: ClubRegistrationRow): Promise<DuplicateHin
 
 async function shapeForAdmin(rows: ClubRegistrationRow[]) {
   const shaped = await shapeRegistrations(rows);
-  const userIds = [...new Set(rows.map((r) => r.userId))];
+  const userIds = [...new Set(rows.map((r) => r.userId).filter((id): id is string => id !== null))];
   const applicants = userIds.length > 0 ? await db.select({ id: user.id, name: user.name, email: user.email }).from(user).where(inArray(user.id, userIds)) : [];
   const applicantById = new Map(applicants.map((a) => [a.id, a]));
   const hints = await Promise.all(rows.map((r) => duplicateHintsFor(r)));
 
   return shaped.map((registration, i) => ({
     ...registration,
-    applicant: applicantById.get(rows[i]!.userId) ?? null,
+    applicant: rows[i]!.userId ? (applicantById.get(rows[i]!.userId!) ?? null) : null,
     duplicateHints: hints[i]!,
     // Wave 15 B7 (E4): manual check link to the register portal, no automatic query.
     registerCheck: registerCheckOf(rows[i]),
   }));
+}
+
+/** The applicant of a registration that is still being decided; an anonymised one (club deleted, Wave 18) has none and cannot be decided any more. */
+function applicantIdOf(reg: { userId: string | null }): string {
+  if (reg.userId === null) throw new ConflictError("Registration has already been decided or is not pending");
+  return reg.userId;
 }
 
 async function applicantOf(userId: string): Promise<{ name: string; email: string; userId: string } | null> {
@@ -202,12 +208,12 @@ async function decideWithNote(c: { get: (k: "user") => { id: string } }, id: str
     await writeAudit(tx, {
       eventType,
       subjectId: row.id,
-      payload: { userId: row.userId, decidedBy: reviewer.id, note },
+      payload: { userId: applicantIdOf(row), decidedBy: reviewer.id, note },
     });
     return row;
   });
 
-  const applicant = await applicantOf(decided.userId).catch((err) => {
+  const applicant = await applicantOf(applicantIdOf(decided)).catch((err) => {
     logger.error({ err, registrationId: decided.id }, "[admin-club-registrations] could not load applicant for notification mail");
     return null;
   });
@@ -235,7 +241,10 @@ adminClubRegistrationRoutes.post("/:id/approve", async (c) => {
   const parsedBody = approveSchema.safeParse(rawBody ?? {});
   if (!parsedBody.success) throw new ValidationError("Invalid request body", { details: parsedBody.error.issues });
   const explicitSlug = parsedBody.data.slug;
-  if (explicitSlug !== undefined) assertValidClubSlug(explicitSlug);
+  if (explicitSlug !== undefined) {
+    assertValidClubSlug(explicitSlug);
+    await assertSlugNotReserved(db, explicitSlug);
+  }
 
   const initial = await loadRegistration(c.req.param("id"));
   if (initial.status !== "pending") throw new ConflictError("Registration has already been decided or is not pending");
@@ -275,7 +284,7 @@ adminClubRegistrationRoutes.post("/:id/approve", async (c) => {
         const slug = explicitSlug ?? (await uniqueClubSlug(db, baseSlug));
         try {
           // metadata tags the organization with this registration, so a half-created one can be recognised below.
-          org = await auth.api.createOrganization({ body: { name: reg.clubName, slug, userId: reg.userId, metadata: { registrationId: reg.id } } });
+          org = await auth.api.createOrganization({ body: { name: reg.clubName, slug, userId: applicantIdOf(reg), metadata: { registrationId: reg.id } } });
         } catch (err) {
           const taken = await db.query.organization.findFirst({ where: eq(organization.slug, slug) });
           if (!taken) throw err;
@@ -293,7 +302,7 @@ adminClubRegistrationRoutes.post("/:id/approve", async (c) => {
       if (!org) throw new ConflictError("Could not assign a unique slug, please try again");
       createdClubId = org.id;
 
-      const owner = await tx.query.member.findFirst({ where: and(eq(member.organizationId, org.id), eq(member.userId, reg.userId)) });
+      const owner = await tx.query.member.findFirst({ where: and(eq(member.organizationId, org.id), eq(member.userId, applicantIdOf(reg))) });
       if (!owner) throw new InternalError("Organization was created without an owner membership");
 
       const [decided] = await tx
@@ -310,14 +319,14 @@ adminClubRegistrationRoutes.post("/:id/approve", async (c) => {
       const memberNumber = founder.memberNumber;
       await tx.insert(clubRoles).values({ memberId: owner.id, roleType: reg.claimedRole });
       // Every club starts with its club-wide standard calendar, so events can be created from day one.
-      await ensureDefaultCalendar(org.id, { createdBy: reg.userId, source: "club_creation", executor: tx });
+      await ensureDefaultCalendar(org.id, { createdBy: applicantIdOf(reg), source: "club_creation", executor: tx });
       // Standard categories/forms (exit form), mail sender, letterhead and controller from the application; raises the setup intro flag (Wave 17).
       await seedClubDefaults(org.id, decided, tx);
 
       await writeAudit(tx, {
         eventType: "club_registration.approve",
         subjectId: reg.id,
-        payload: { clubId: org.id, slug: org.slug, userId: reg.userId, memberId: owner.id, clubMemberId: founder.id, decidedBy: reviewer.id, claimedRole: reg.claimedRole, memberNumber },
+        payload: { clubId: org.id, slug: org.slug, userId: applicantIdOf(reg), memberId: owner.id, clubMemberId: founder.id, decidedBy: reviewer.id, claimedRole: reg.claimedRole, memberNumber },
       });
 
       return { registration: decided, club: { id: org.id, name: org.name, slug: org.slug } };
@@ -336,7 +345,7 @@ adminClubRegistrationRoutes.post("/:id/approve", async (c) => {
   }
 
   // Committed from here on: nothing below may undo or fail the approval (mail is best effort).
-  const applicant = await applicantOf(result.registration.userId).catch((err) => {
+  const applicant = await applicantOf(applicantIdOf(result.registration)).catch((err) => {
     logger.error({ err, registrationId: result.registration.id }, "[admin-club-registrations] could not load applicant for approval mail");
     return null;
   });
