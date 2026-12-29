@@ -1,4 +1,4 @@
-import { zipSync, strToU8, type Zippable } from "fflate";
+import { strToU8, Zip, ZipDeflate, ZipPassThrough } from "fflate";
 import { and, asc, eq, inArray, isNotNull, lt, ne, sql } from "drizzle-orm";
 
 import { organization } from "../auth/auth-schema.js";
@@ -27,6 +27,7 @@ import { logger } from "./logger.js";
 import { ArchiveTooLargeError, deleteMedia, findMediaByKey, maxArchiveBytes, readRegisteredFile, storeClubArchive } from "./media.js";
 import { buildCsv, CSV_BOM } from "./member-csv.js";
 import { exportMinutes } from "./minutes.js";
+import { safeErrorSummary } from "./safe-error.js";
 import { buildXlsx } from "./xlsx.js";
 
 /**
@@ -53,6 +54,8 @@ export async function requestArchiveExport(args: { clubId: string; userId: strin
   const row = await db.transaction(async (tx) => {
     // One build at a time per club (advisory lock, released with the transaction).
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`club-archive:${args.clubId}`}, 0))`);
+    // A build whose process died for good must not block the club (the hourly sweep does the same).
+    await failAbandonedExports(tx, args.clubId);
     const [active] = await tx
       .select({ id: clubArchiveExports.id })
       .from(clubArchiveExports)
@@ -113,39 +116,67 @@ export function safeSegment(value: string, fallback = "datei"): string {
   return cleaned === "" || cleaned === "." || cleaned === ".." ? fallback : cleaned;
 }
 
+/** The deletion of the club started: the build stops and leaves nothing behind. */
+class ArchiveAbortedError extends Error {}
+
+/** Writes the ZIP entry by entry to `write` (the media layer): only the entry at hand is in memory, never the whole archive. */
 class ArchiveBuilder {
-  readonly entries: Zippable = {};
   private bytes = 0;
   private readonly used = new Set<string>();
+  private readonly pending: Uint8Array[] = [];
+  private failure: Error | null = null;
+  private readonly zip = new Zip((err, chunk) => {
+    if (err) this.failure = err;
+    else this.pending.push(chunk);
+  });
   documentFiles = 0;
 
-  add(path: string, data: Uint8Array, opts: { store?: boolean } = {}): void {
+  constructor(
+    private readonly clubId: string,
+    private readonly write: (chunk: Uint8Array) => Promise<void>,
+  ) {}
+
+  async add(path: string, data: Uint8Array, opts: { store?: boolean } = {}): Promise<void> {
     this.bytes += data.length;
     if (this.bytes > maxArchiveBytes()) throw new ArchiveTooLargeError();
     let name = path;
     for (let i = 2; this.used.has(name.toLowerCase()); i++) name = path.replace(/(\.[^./]*)?$/, (ext) => `-${i}${ext ?? ""}`);
     this.used.add(name.toLowerCase());
-    this.entries[name] = opts.store ? [data, { level: 0 }] : data;
+    const entry = opts.store ? new ZipPassThrough(name) : new ZipDeflate(name, { level: 6 });
+    this.zip.add(entry);
+    entry.push(data, true);
+    await this.flush();
   }
 
-  addText(path: string, text: string): void {
-    this.add(path, strToU8(text));
+  async addText(path: string, text: string): Promise<void> {
+    await this.add(path, strToU8(text));
   }
 
-  get total(): number {
-    return this.bytes;
+  /** Called between the entries: a deletion that has started must not wait for the rest of a long build. */
+  async checkpoint(): Promise<void> {
+    if (await isClubBeingDeleted(this.clubId)) throw new ArchiveAbortedError();
+  }
+
+  async finish(): Promise<void> {
+    this.zip.end();
+    await this.flush();
+  }
+
+  private async flush(): Promise<void> {
+    for (let chunk = this.pending.shift(); chunk; chunk = this.pending.shift()) await this.write(chunk);
+    if (this.failure) throw this.failure;
   }
 }
 
 // --- sections ----------------------------------------------------------------------------------------------------------
 
-async function addMasterData(zip: ArchiveBuilder, clubId: string): Promise<{ name: string }> {
+async function addMasterData(zip: ArchiveBuilder, clubId: string): Promise<void> {
   const [club] = await db.select().from(organization).where(eq(organization.id, clubId)).limit(1);
   if (!club) throw new NotFoundError("Club not found");
   const [settings] = await db.select().from(clubSettings).where(eq(clubSettings.clubId, clubId)).limit(1);
   const depts = await db.select({ name: departments.name }).from(departments).where(eq(departments.clubId, clubId)).orderBy(asc(departments.name));
   const categories = await db.select({ name: memberCategories.name, archivedAt: memberCategories.archivedAt }).from(memberCategories).where(eq(memberCategories.clubId, clubId)).orderBy(asc(memberCategories.sortOrder));
-  zip.add(
+  await zip.add(
     "verein/stammdaten.csv",
     csvFile(["Feld", "Wert"], [
       ["Name", club.name],
@@ -160,9 +191,8 @@ async function addMasterData(zip: ArchiveBuilder, clubId: string): Promise<{ nam
       ["Datenschutzkontakt", settings?.privacyContact ?? ""],
     ]),
   );
-  zip.add("verein/abteilungen.csv", csvFile(["Abteilung"], depts.map((d) => [d.name])));
-  zip.add("verein/mitgliedskategorien.csv", csvFile(["Kategorie", "Archiviert am"], categories.map((c) => [c.name, iso(c.archivedAt)])));
-  return { name: club.name };
+  await zip.add("verein/abteilungen.csv", csvFile(["Abteilung"], depts.map((d) => [d.name])));
+  await zip.add("verein/mitgliedskategorien.csv", csvFile(["Kategorie", "Archiviert am"], categories.map((c) => [c.name, iso(c.archivedAt)])));
 }
 
 async function addMembers(zip: ArchiveBuilder, clubId: string): Promise<number> {
@@ -174,8 +204,8 @@ async function addMembers(zip: ArchiveBuilder, clubId: string): Promise<number> 
     .orderBy(asc(clubMembers.lastName), asc(clubMembers.displayName));
   const header = ["Mitgliedsnummer", "Name", "Vorname", "Nachname", "Geburtsdatum", "Straße", "PLZ", "Ort", "Telefon", "E-Mail", "Notfallkontakt", "Notfalltelefon", "Status", "Kategorie", "Eintritt", "Austritt", "Austrittsgrund"];
   const data = rows.map(({ m, category }) => [m.memberNumber, m.displayName, m.firstName, m.lastName, m.birthDate, m.street, m.postalCode, m.city, m.phone, m.contactEmail, m.emergencyContactName, m.emergencyContactPhone, m.status, category, m.joinedAt, m.leftAt, m.exitReason]);
-  zip.add("mitglieder/mitglieder.csv", csvFile(header, data));
-  zip.add("mitglieder/mitglieder.xlsx", buildXlsx("Mitglieder", [header.map((h) => ({ text: h, bold: true })), ...data], header.map(() => 18)), { store: true });
+  await zip.add("mitglieder/mitglieder.csv", csvFile(header, data));
+  await zip.add("mitglieder/mitglieder.xlsx", buildXlsx("Mitglieder", [header.map((h) => ({ text: h, bold: true })), ...data], header.map(() => 18)), { store: true });
   return rows.length;
 }
 
@@ -199,6 +229,7 @@ async function addDocuments(zip: ArchiveBuilder, clubId: string): Promise<void> 
     .orderBy(asc(documents.title));
   const missing: string[] = [];
   for (const r of rows) {
+    await zip.checkpoint();
     const file = await readRegisteredFile(clubId, r.key, Math.max(r.size, 1) + 1024);
     const dir = pathOf(r.folderId);
     const label = `${dir ? `${dir}/` : ""}${safeSegment(r.filename || r.title)}`;
@@ -206,10 +237,10 @@ async function addDocuments(zip: ArchiveBuilder, clubId: string): Promise<void> 
       missing.push(label);
       continue;
     }
-    zip.add(`dokumente/${label}`, new Uint8Array(file.buffer), { store: true });
+    await zip.add(`dokumente/${label}`, new Uint8Array(file.buffer), { store: true });
     zip.documentFiles += 1;
   }
-  if (missing.length > 0) zip.addText("dokumente/FEHLENDE-DATEIEN.txt", `Diese Dateien konnten nicht gelesen werden:\n${missing.join("\n")}\n`);
+  if (missing.length > 0) await zip.addText("dokumente/FEHLENDE-DATEIEN.txt", `Diese Dateien konnten nicht gelesen werden:\n${missing.join("\n")}\n`);
 }
 
 async function addMinutes(zip: ArchiveBuilder, clubId: string): Promise<void> {
@@ -217,7 +248,7 @@ async function addMinutes(zip: ArchiveBuilder, clubId: string): Promise<void> {
   for (const meeting of list) {
     try {
       const { body } = await exportMinutes({ meeting, includeDrafts: true, includeNames: true, format: "html" });
-      zip.addText(`protokolle/${day(meeting.scheduledAt)}-${safeSegment(meeting.title, "sitzung")}.html`, body);
+      await zip.addText(`protokolle/${day(meeting.scheduledAt)}-${safeSegment(meeting.title, "sitzung")}.html`, body);
     } catch (err) {
       if (!(err instanceof NotFoundError)) throw err; // a meeting without minutes has nothing to export
     }
@@ -228,7 +259,7 @@ async function addAnnouncements(zip: ArchiveBuilder, clubId: string): Promise<vo
   const list = await db.select().from(clubAnnouncements).where(and(eq(clubAnnouncements.clubId, clubId), ne(clubAnnouncements.status, "draft"))).orderBy(asc(clubAnnouncements.createdAt));
   for (const a of list) {
     const body = `<p><small>${escapeHtml(iso(a.sentAt ?? a.publishAt ?? a.createdAt))}${a.urgent ? " · dringend" : ""}</small></p>\n<pre>${escapeHtml(a.body)}</pre>`;
-    zip.addText(`mitteilungen/${day(a.sentAt ?? a.publishAt ?? a.createdAt)}-${safeSegment(a.title, "mitteilung")}.html`, page(a.title, body));
+    await zip.addText(`mitteilungen/${day(a.sentAt ?? a.publishAt ?? a.createdAt)}-${safeSegment(a.title, "mitteilung")}.html`, page(a.title, body));
   }
 }
 
@@ -244,7 +275,7 @@ async function addEvents(zip: ArchiveBuilder, clubId: string): Promise<void> {
     rows.map(({ e }) => ({ id: e.id, title: e.title, description: e.description, startsAt: e.startsAt, endsAt: e.endsAt, cancelled: e.cancelledAt !== null, allDay: e.allDay, updatedAt: e.updatedAt })),
     { calendarName: "Termine", timezone },
   );
-  zip.addText("termine/termine.ics", ics);
+  await zip.addText("termine/termine.ics", ics);
 }
 
 async function addBallotResults(zip: ArchiveBuilder, clubId: string): Promise<void> {
@@ -257,7 +288,7 @@ async function addBallotResults(zip: ArchiveBuilder, clubId: string): Promise<vo
   const body = list
     .map((b) => `<section><h2>${escapeHtml(b.title)}</h2><p>Status: ${escapeHtml(b.status)}, Art: ${escapeHtml(b.kind)}, Verfahren: ${escapeHtml(b.mode)}, geschlossen: ${escapeHtml(iso(b.closedAt))}</p>${b.result ? `<pre>${escapeHtml(JSON.stringify(b.result, null, 2))}</pre>` : ""}${b.resultHash ? `<p>Prüfsumme: ${escapeHtml(b.resultHash)}</p>` : ""}</section>`)
     .join("\n");
-  zip.addText("abstimmungen/ergebnisse.html", page("Abstimmungsergebnisse", body || "<p>Keine abgeschlossenen Abstimmungen.</p>"));
+  await zip.addText("abstimmungen/ergebnisse.html", page("Abstimmungsergebnisse", body || "<p>Keine abgeschlossenen Abstimmungen.</p>"));
 }
 
 async function addForms(zip: ArchiveBuilder, clubId: string): Promise<void> {
@@ -266,7 +297,7 @@ async function addForms(zip: ArchiveBuilder, clubId: string): Promise<void> {
     const subs = await db.select().from(formSubmissions).where(and(eq(formSubmissions.formId, f.id), ne(formSubmissions.status, "draft"))).orderBy(asc(formSubmissions.createdAt));
     const keys = [...new Set(subs.flatMap((s) => Object.keys((s.answers ?? {}) as Record<string, unknown>)))].sort();
     const cell = (v: unknown): string => (v === null || v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v));
-    zip.add(
+    await zip.add(
       `formulare/${safeSegment(f.name, "formular")}-antworten.csv`,
       csvFile(["Eingereicht am", "Status", "Für", ...keys], subs.map((s) => [iso(s.submittedAt ?? s.createdAt), s.status, s.onBehalfOf, ...keys.map((k) => cell((s.answers as Record<string, unknown>)[k]))])),
     );
@@ -282,31 +313,23 @@ async function addConsents(zip: ArchiveBuilder, clubId: string): Promise<void> {
     .innerJoin(consentTexts, eq(consentTexts.id, consentRecords.textVersionId))
     .where(eq(consentRecords.clubId, clubId))
     .orderBy(asc(consentRecords.createdAt));
-  zip.add(
+  await zip.add(
     "einwilligungen/einwilligungsnachweise.csv",
     csvFile(["Zeitpunkt", "Mitgliedsnummer", "Name", "Zweck", "Textversion", "Prüfsumme des Textes", "Aktion", "Gegeben von", "Beleg-Datum", "Beleg-Quelle"], rows.map((x) => [iso(x.r.createdAt), x.memberNumber, x.memberName, x.purpose, x.version, x.textHash, x.r.action, x.r.givenBy, x.r.proofDate, x.r.proofSource])),
   );
 }
 
-export interface BuiltArchive {
-  buffer: Buffer;
-  fileCount: number;
-  clubName: string;
-}
-
-/** Builds the ZIP in memory (cap: `ARCHIVE_EXPORT_MAX_BYTES`). Throws `ArchiveTooLargeError` above the cap. */
-export async function buildClubArchive(clubId: string, now = new Date()): Promise<BuiltArchive> {
-  const zip = new ArchiveBuilder();
-  const { name } = await addMasterData(zip, clubId);
+/** Writes the ZIP to `write` (cap: `ARCHIVE_EXPORT_MAX_BYTES`, `ArchiveTooLargeError` above it); returns the number of document files. */
+async function buildClubArchive(clubId: string, write: (chunk: Uint8Array) => Promise<void>, now = new Date()): Promise<{ fileCount: number }> {
+  const zip = new ArchiveBuilder(clubId, write);
+  await addMasterData(zip, clubId);
   const members = await addMembers(zip, clubId);
-  await addDocuments(zip, clubId);
-  await addMinutes(zip, clubId);
-  await addAnnouncements(zip, clubId);
-  await addEvents(zip, clubId);
-  await addBallotResults(zip, clubId);
-  await addForms(zip, clubId);
-  await addConsents(zip, clubId);
-  zip.addText(
+  for (const section of [addDocuments, addMinutes, addAnnouncements, addEvents, addBallotResults, addForms, addConsents]) {
+    await section(zip, clubId);
+    await zip.checkpoint();
+  }
+  const ttl = archiveTtlDays();
+  await zip.addText(
     "LIESMICH.txt",
     [
       `Vereinsarchiv von MyVerein, erstellt am ${now.toISOString().slice(0, 10)}.`,
@@ -318,14 +341,54 @@ export async function buildClubArchive(clubId: string, now = new Date()): Promis
       `Mitglieder im Archiv: ${members}. Dokumentdateien: ${zip.documentFiles}.`,
       "Nicht enthalten: persönliche Ablagen einzelner Mitglieder, hochgeladene Dateien aus Formularen, Fotos.",
       "Diese Datei enthält personenbezogene Daten: sicher aufbewahren, nicht weitergeben und nach Gebrauch löschen.",
-      "Der Download steht 7 Tage zur Verfügung. Das ist keine Rechtsberatung: Aufbewahrungspflichten prüfst du selbst.",
+      `Der Download steht ${ttl === 1 ? "1 Tag" : `${ttl} Tage`} zur Verfügung, höchstens bis zur Löschung des Vereins. Das ist keine Rechtsberatung: Aufbewahrungspflichten prüfst du selbst.`,
     ].join("\n"),
   );
-  const buffer = Buffer.from(zipSync(zip.entries, { level: 6 }));
-  return { buffer, fileCount: zip.documentFiles, clubName: name };
+  await zip.finish();
+  return { fileCount: zip.documentFiles };
 }
 
 // --- job ---------------------------------------------------------------------------------------------------------------
+
+/** How long a build waits when another club's archive is being built. */
+const BUSY_RETRY_MS = 30_000;
+
+/** Exports `queued` / `running` without a job that could still finish them (killed on the last attempt, `dead`, removed) become `failed`. */
+async function failAbandonedExports(executor: Pick<typeof db, "update">, clubId?: string): Promise<Array<{ id: string; clubId: string }>> {
+  return executor
+    .update(clubArchiveExports)
+    .set({ status: "failed", errorCode: "archive_failed", finishedAt: new Date() })
+    .where(
+      and(
+        inArray(clubArchiveExports.status, ["queued", "running"]),
+        ...(clubId ? [eq(clubArchiveExports.clubId, clubId)] : []),
+        sql`NOT EXISTS (SELECT 1 FROM jobs j WHERE j.type = ${ARCHIVE_EXPORT_JOB_TYPE} AND j.status IN ('queued', 'running', 'failed') AND j.payload->>'exportId' = ${clubArchiveExports.id}::text)`,
+      ),
+    )
+    .returning({ id: clubArchiveExports.id, clubId: clubArchiveExports.clubId });
+}
+
+/** Files of an earlier, interrupted run of this export (registered, but the export never became `ready`). */
+async function dropFilesOf(exportId: string, clubId: string): Promise<void> {
+  const files = await db.select({ key: mediaFiles.storageKey }).from(mediaFiles).where(and(eq(mediaFiles.ownerType, ARCHIVE_OWNER), eq(mediaFiles.ownerId, exportId), sql`${mediaFiles.deletedAt} IS NULL`));
+  for (const f of files) await deleteMedia(f.key, clubId);
+}
+
+/**
+ * Only ONE archive is built at a time in the whole installation (reading and packing a club is the heaviest job there is). Claims the
+ * build; false if another export is running right now, i.e. a worker holds a live lease on its job.
+ */
+async function claimBuild(exportId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('club-archive-build', 0))`);
+    const busy = await tx.execute(sql`
+      SELECT 1 FROM club_archive_exports e JOIN jobs j ON j.type = ${ARCHIVE_EXPORT_JOB_TYPE} AND j.payload->>'exportId' = e.id::text
+      WHERE e.status = 'running' AND e.id <> ${exportId} AND j.status = 'running' AND j.locked_until > now() LIMIT 1`);
+    if (busy.rows.length > 0) return false;
+    await tx.update(clubArchiveExports).set({ status: "running" }).where(eq(clubArchiveExports.id, exportId));
+    return true;
+  });
+}
 
 /** Job `club_archive_export` (payload: `{ exportId }`): builds the ZIP and registers it; failures end in `status = failed` with a short code. */
 export async function handleArchiveExport(job: JobContext): Promise<void> {
@@ -334,12 +397,19 @@ export async function handleArchiveExport(job: JobContext): Promise<void> {
   const [row] = await db.select().from(clubArchiveExports).where(eq(clubArchiveExports.id, exportId)).limit(1);
   if (!row || (row.status !== "queued" && row.status !== "running")) return;
   if (await isClubBeingDeleted(row.clubId)) return;
-  await db.update(clubArchiveExports).set({ status: "running" }).where(eq(clubArchiveExports.id, exportId));
+  if (!(await claimBuild(exportId))) {
+    await enqueue({ type: ARCHIVE_EXPORT_JOB_TYPE, payload: { exportId }, runAt: new Date(Date.now() + BUSY_RETRY_MS), dedupeKey: `${ARCHIVE_EXPORT_JOB_TYPE}:${exportId}:${Date.now()}`, maxAttempts: 2 });
+    return;
+  }
   try {
-    const built = await buildClubArchive(row.clubId);
-    // The deletion of the club may have started while the ZIP was built: nothing is stored any more.
-    if (await isClubBeingDeleted(row.clubId)) return;
-    const media = await storeClubArchive({ buffer: built.buffer, clubId: row.clubId, ownerId: exportId, filename: `vereinsarchiv-${new Date().toISOString().slice(0, 10)}.zip`, uploadedBy: row.requestedBy });
+    await dropFilesOf(exportId, row.clubId);
+    const { media, result } = await storeClubArchive({
+      clubId: row.clubId,
+      ownerId: exportId,
+      filename: `vereinsarchiv-${new Date().toISOString().slice(0, 10)}.zip`,
+      uploadedBy: row.requestedBy,
+      build: (write) => buildClubArchive(row.clubId, write),
+    });
     if (await isClubBeingDeleted(row.clubId)) {
       await deleteMedia(media.storageKey, row.clubId);
       return;
@@ -347,20 +417,32 @@ export async function handleArchiveExport(job: JobContext): Promise<void> {
     const now = new Date();
     // Only one finished archive per club stays around: the earlier ones go away now.
     const older = await db.select({ id: clubArchiveExports.id, key: clubArchiveExports.storageKey }).from(clubArchiveExports).where(and(eq(clubArchiveExports.clubId, row.clubId), eq(clubArchiveExports.status, "ready"), ne(clubArchiveExports.id, exportId)));
-    await db
+    const finished = await db
       .update(clubArchiveExports)
-      .set({ status: "ready", storageKey: media.storageKey, sizeBytes: media.sizeBytes, fileCount: built.fileCount, finishedAt: now, expiresAt: new Date(now.getTime() + archiveTtlDays() * 86_400_000), errorCode: null })
-      .where(eq(clubArchiveExports.id, exportId));
+      .set({ status: "ready", storageKey: media.storageKey, sizeBytes: media.sizeBytes, fileCount: result.fileCount, finishedAt: now, expiresAt: new Date(now.getTime() + archiveTtlDays() * 86_400_000), errorCode: null })
+      .where(and(eq(clubArchiveExports.id, exportId), eq(clubArchiveExports.status, "running")))
+      .returning({ id: clubArchiveExports.id });
+    if (finished.length === 0) {
+      // Given up in the meantime (this worker had lost its lease): nobody refers to the file.
+      await deleteMedia(media.storageKey, row.clubId);
+      return;
+    }
     for (const o of older) await expireArchive(o.id, o.key, row.clubId);
   } catch (err) {
+    if (err instanceof ArchiveAbortedError) return; // the deletion removes the export row
     const tooLarge = err instanceof ArchiveTooLargeError;
-    if (!tooLarge) logger.error({ err, exportId }, "[archive] build failed");
+    const retry = !tooLarge && job.attempt < job.maxAttempts;
     // No retry for a deterministic failure; an unexpected one is retried by the queue while attempts are left.
-    await db.update(clubArchiveExports).set({ status: "failed", errorCode: tooLarge ? "archive_too_large" : "archive_failed", finishedAt: new Date() }).where(eq(clubArchiveExports.id, exportId));
-    if (!tooLarge && job.attempt < job.maxAttempts) {
-      await db.update(clubArchiveExports).set({ status: "queued", errorCode: null, finishedAt: null }).where(eq(clubArchiveExports.id, exportId));
-      throw err;
-    }
+    await db
+      .update(clubArchiveExports)
+      .set(retry ? { status: "queued" } : { status: "failed", errorCode: tooLarge ? "archive_too_large" : "archive_failed", finishedAt: new Date() })
+      .where(and(eq(clubArchiveExports.id, exportId), eq(clubArchiveExports.status, "running")));
+    if (tooLarge) return;
+    // Class and code only: a message could contain query parameters (names) or titles of documents.
+    const summary = safeErrorSummary(err);
+    logger.error({ exportId, error: summary }, "[archive] build failed");
+    // eslint-disable-next-line preserve-caught-error
+    if (retry) throw new Error(`archive build failed (${summary})`);
   }
 }
 
@@ -369,8 +451,12 @@ async function expireArchive(id: string, key: string | null, clubId: string): Pr
   await db.update(clubArchiveExports).set({ status: "expired", storageKey: null }).where(eq(clubArchiveExports.id, id));
 }
 
-/** Hourly job: archives past their expiry are removed (file + registry tombstone), also stray ones whose export row is gone. */
+/**
+ * Hourly job: archives past their expiry are removed (file + registry tombstone), also stray ones whose export row is gone; builds that
+ * nobody will finish any more become `failed`.
+ */
 export async function handleArchiveSweep(): Promise<void> {
+  for (const abandoned of await failAbandonedExports(db)) await dropFilesOf(abandoned.id, abandoned.clubId);
   const due = await db
     .select({ id: clubArchiveExports.id, key: clubArchiveExports.storageKey, clubId: clubArchiveExports.clubId })
     .from(clubArchiveExports)

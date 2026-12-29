@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { isCleanText } from "./text-policy.js";
@@ -27,6 +27,20 @@ export async function putObject({ prefix, extension, buffer }: { prefix: string;
   await writeFile(path.join(UPLOADS_DIR, key), buffer);
 
   return { key };
+}
+
+/** Writer of a new object that is produced piece by piece (never held in memory as a whole). The caller must `close` it, also on an error. */
+export interface ObjectWriter {
+  key: string;
+  write(chunk: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+}
+
+export async function openObjectWriter({ prefix, extension }: { prefix: string; extension: string }): Promise<ObjectWriter> {
+  await mkdir(path.join(UPLOADS_DIR, prefix), { recursive: true });
+  const key = `${prefix}/${randomUUID()}.${extension.replace(/[^a-z0-9]/gi, "").slice(0, 8).toLowerCase()}`;
+  const handle = await open(resolveInside(key), "wx");
+  return { key, write: (chunk) => handle.appendFile(chunk), close: () => handle.close() };
 }
 
 /**

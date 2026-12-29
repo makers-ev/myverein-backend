@@ -18,7 +18,7 @@ import { MalformedImageError, stripImageMetadata } from "./image-sanitize.js";
 import { logger } from "./logger.js";
 import { buildMediaUrl, buildPublicMediaUrl } from "./media-url.js";
 import { checkStorageThresholds, effectiveQuotaBytes, platformQuotaBytes, usedBytes } from "./media-quota.js";
-import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, prefixExists, putObject, removePrefix, sanitizeFilename, writeObject } from "./storage.js";
+import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, openObjectWriter, prefixExists, putObject, removePrefix, sanitizeFilename, writeObject } from "./storage.js";
 import { writeAudit } from "./audit.js";
 import { incCounter } from "./metrics.js";
 
@@ -261,10 +261,13 @@ export async function storeGeneratedPdf(input: StoreGeneratedPdfInput): Promise<
   }
 }
 
-/** Cap of the club archive ZIP (`ARCHIVE_EXPORT_MAX_BYTES`, default 512 MiB): it is built in memory. */
+/** Largest size the `integer` columns (`media_files.size_bytes`) can hold. */
+const MAX_REGISTERED_BYTES = 2_147_483_647;
+
+/** Cap of the club archive ZIP and of its unpacked content (`ARCHIVE_EXPORT_MAX_BYTES`, default 256 MiB, at most 2 GiB). */
 export function maxArchiveBytes(): number {
   const n = Number(process.env.ARCHIVE_EXPORT_MAX_BYTES);
-  return Number.isFinite(n) && n >= 1024 ? Math.floor(n) : 512 * 1024 * 1024;
+  return Number.isFinite(n) && n >= 1024 ? Math.min(MAX_REGISTERED_BYTES, Math.floor(n)) : 256 * 1024 * 1024;
 }
 
 export class ArchiveTooLargeError extends Error {
@@ -275,38 +278,52 @@ export class ArchiveTooLargeError extends Error {
 }
 
 /**
- * Registers the ZIP archive of a whole club (Wave 18 B3) built by the server: size cap, `PK\x03\x04` magic bytes, registry row
- * (`owner_type = club_archive`, ALWAYS sensitive and private: only streamed to an authenticated, authorised caller with an audit
- * entry, never as a signed URL). It is excluded from the storage quota (see `usedBytes`) so a full club can still take its data
- * along; the cap above and the 7-day expiry bound the space instead.
+ * Stores and registers the ZIP archive of a whole club (Wave 18 B3) built by the server: `build` writes it piece by piece, so it never
+ * lies in memory as a whole. Size cap, `PK\x03\x04` magic bytes, registry row (`owner_type = club_archive`, ALWAYS sensitive and
+ * private: only streamed to an authenticated, authorised caller with an audit entry, never as a signed URL). It is excluded from the
+ * storage quota (see `usedBytes`) so a full club can still take its data along; the cap and the 7-day expiry bound the space instead.
+ * When `build` (or anything after it) throws, the partial file is removed and nothing is registered.
  */
-export async function storeClubArchive(input: { buffer: Buffer; clubId: string; ownerId: string; filename: string; uploadedBy: string | null }): Promise<MediaFileRow> {
-  const { buffer } = input;
-  if (buffer.length === 0) throw new ValidationError("Generated archive is empty");
-  if (buffer.length > maxArchiveBytes()) throw new ArchiveTooLargeError();
-  if (!(buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04)) throw new ValidationError("Generated archive is not a ZIP file");
-  const { key } = await putObject({ prefix: `${input.clubId}/archive`, extension: "zip", buffer });
+export async function storeClubArchive<T>(input: { clubId: string; ownerId: string; filename: string; uploadedBy: string | null; build: (write: (chunk: Uint8Array) => Promise<void>) => Promise<T> }): Promise<{ media: MediaFileRow; result: T }> {
+  const writer = await openObjectWriter({ prefix: `${input.clubId}/archive`, extension: "zip" });
+  const hash = createHash("sha256");
+  const magic: number[] = [];
+  let size = 0;
   try {
+    let result: T;
+    try {
+      result = await input.build(async (chunk) => {
+        size += chunk.length;
+        if (size > maxArchiveBytes()) throw new ArchiveTooLargeError();
+        for (let i = 0; magic.length < 4 && i < chunk.length; i += 1) magic.push(chunk[i]!);
+        hash.update(chunk);
+        await writer.write(chunk);
+      });
+    } finally {
+      await writer.close();
+    }
+    if (size === 0) throw new ValidationError("Generated archive is empty");
+    if (!(magic[0] === 0x50 && magic[1] === 0x4b && magic[2] === 0x03 && magic[3] === 0x04)) throw new ValidationError("Generated archive is not a ZIP file");
     const [row] = await db
       .insert(mediaFiles)
       .values({
         clubId: input.clubId,
-        storageKey: key,
+        storageKey: writer.key,
         ownerType: ARCHIVE_OWNER,
         ownerId: input.ownerId,
         kind: "document",
         mimeType: "application/zip",
-        sizeBytes: buffer.length,
-        sha256: createHash("sha256").update(buffer).digest("hex"),
+        sizeBytes: size,
+        sha256: hash.digest("hex"),
         originalFilename: sanitizeFilename(input.filename),
         sensitive: true,
         visibility: "private",
         uploadedBy: input.uploadedBy,
       })
       .returning();
-    return row!;
+    return { media: row!, result };
   } catch (err) {
-    await discardStoredFile(key);
+    await discardStoredFile(writer.key);
     throw err;
   }
 }
