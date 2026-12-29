@@ -1035,6 +1035,34 @@ describe("rights matrix (deny-by-default for the implicit role mitglied)", () =>
       await db.delete(clubArchiveExports).where(eq(clubArchiveExports.clubId, clubId));
     }
   }, 240_000);
+  // Wave 18 review N9: while the deletion RUNS nothing of the club can be read or written, whatever the route (reads included, also the
+  // exemptions of the grace period and the exports). Only the state stays, and the cancel answers `409 deletion_running`.
+  it("locks every clubGuard route, reads included, while the club is being deleted (Wave 18 N9)", async () => {
+    await db.insert(clubDeletionRequests).values({ clubId, status: "deleting", scheduledFor: new Date(Date.now() - 1000) });
+    try {
+      const routes = [...new Set(app.routes.filter((r) => r.method !== "ALL").map((r) => `${r.method} ${r.path}`))];
+      const OPEN = new Set(["GET /clubs/:clubId/deletion", "DELETE /clubs/:clubId/deletion"]);
+      const problems: string[] = [];
+      let reads = 0;
+      for (const key of routes) {
+        const [method, path] = key.split(" ") as [string, string];
+        if (OPEN.has(key) || Object.keys(SUSPENSION_EXEMPT).some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) continue;
+        const res = await req(fillParams(path.replace(":clubId", clubId)), cookieFounder, { method, body: method === "GET" ? undefined : (SAMPLE_BODIES[key] ?? {}) });
+        const body = (await res.json().catch(() => null)) as { error?: { code?: string } } | null;
+        if (method === "GET") reads += 1;
+        if (res.status !== 403 || body?.error?.code !== "CLUB_DELETION_PENDING") problems.push(`${key} -> ${res.status} ${body?.error?.code ?? ""}`);
+      }
+      expect(problems, problems.join("\n")).toEqual([]);
+      expect(reads).toBeGreaterThan(80);
+      const status = await req(`/clubs/${clubId}/deletion`, cookiePlain);
+      expect(((await status.json()) as { data: { status: string } }).data.status).toBe("deleting");
+      const cancel = await req(`/clubs/${clubId}/deletion`, cookieFounder, { method: "DELETE" });
+      expect(cancel.status).toBe(409);
+      expect(((await cancel.json()) as { error: { details: { code: string } } }).error.details.code).toBe("deletion_running");
+    } finally {
+      await db.delete(clubDeletionRequests).where(eq(clubDeletionRequests.clubId, clubId));
+    }
+  }, 240_000);
   // Wave 15 B2: external logins never reach member data. Every registered route (writes AND reads) is called by a sponsor and a
   // service provider; only their own view, own profile and own inbox (EXTERNAL_ALLOWED) and the non-club routes may answer
   // anything but 403/404 (401 for the admin routes).
