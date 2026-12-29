@@ -25,7 +25,7 @@ import { adminGuard, type SessionEnv } from "../middleware/session-guard.js";
  *
  *   GET  /                              open + recent requests (step, attempts, last error, `stuck`) and pending proposals
  *   GET  /:id                           one request with its platform events
- *   POST /:id/expedite                  run now (legal request)
+ *   POST /:id/expedite                  run earlier with 48 hours notice (legal request), or restart a stuck run
  *   POST /:id/hold, /:id/unhold         stop / resume the countdown
  *   POST /:id/cancel                    cancel a request (the only way to stop a deletion the platform started)
  *   POST /                              propose the deletion of a club without its request (reason; needs a second admin)

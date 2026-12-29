@@ -1981,7 +1981,7 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `deletion_already_requested` | 409 | `lib/club-deletion-admin.ts`, `lib/club-deletion.ts`, `routes/club-deletion.ts` |
 | `deletion_not_on_hold` | 409 | `lib/club-deletion-admin.ts` |
 | `deletion_not_open` | 409 | `lib/club-deletion-admin.ts` |
-| `deletion_running` | 409 | `lib/club-deletion.ts` |
+| `deletion_running` | 409 | `lib/club-deletion-admin.ts`, `lib/club-deletion.ts` |
 | `department_not_allowed` | 422 | `lib/elections.ts` |
 | `department_required` | 422 | `lib/elections.ts` |
 | `document_not_available` | 409 | `routes/acknowledgements.ts` |
