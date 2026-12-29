@@ -1,5 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 
+import { organization } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { clubDeletionRequests, OPEN_DELETION_STATUSES, type ClubDeletionRequestRow } from "../db/schema/club-deletion.js";
 import { AppError } from "./errors.js";
@@ -42,8 +43,20 @@ export class ClubDeletionPendingError extends AppError {
 }
 
 /** For the entry points that bring NEW people or data into a club (applications, invitations): refused while the deletion is announced. */
-export async function assertClubNotPendingDeletion(clubId: string): Promise<void> {
-  const open = await openDeletionOf(clubId);
+export async function assertClubNotPendingDeletion(clubId: string, executor: Executor = db): Promise<void> {
+  const open = await openDeletionOf(clubId, executor);
   if (open) throw new ClubDeletionPendingError(open);
+}
+
+/** For reading and withdrawing outside `clubGuard` (a right, open in the grace period): refused only while the deletion runs. */
+export async function assertClubNotDeleting(clubId: string, executor: Executor = db): Promise<void> {
+  const open = await openDeletionOf(clubId, executor);
+  if (open?.status === "deleting") throw new ClubDeletionPendingError(open);
+}
+
+/** True while the club is being deleted or already gone: background work for it must stop and store nothing. */
+export async function isClubBeingDeleted(clubId: string): Promise<boolean> {
+  if ((await openDeletionOf(clubId))?.status === "deleting") return true;
+  return (await db.select({ id: organization.id }).from(organization).where(eq(organization.id, clubId)).limit(1)).length === 0;
 }
 

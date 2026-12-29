@@ -21,7 +21,8 @@ import { findClubBySlug, resetDemoClub } from "../scripts/demo/reset.js";
 import { seedDemoClub } from "../scripts/seed-demo.js";
 import { writeAudit } from "./audit.js";
 import { cancelClubDeletion, requestClubDeletion, sha256Hex } from "./club-deletion.js";
-import { DELETION_STEPS, EXPLICIT_DELETION_TABLES, RESTRICT_TABLES, RETAINED_BY_DESIGN, runClubDeletion, type DeletionStep } from "./club-deletion-job.js";
+import { DELETION_STEPS, EXPLICIT_DELETION_TABLES, RESTRICT_TABLES, runClubDeletion, type DeletionStep } from "./club-deletion-job.js";
+import { clubColumns, RETAINED_BY_DESIGN } from "./club-deletion-verify.js";
 import { handleArchiveExport, requestArchiveExport } from "./club-archive.js";
 import { createUploadedDocument } from "./documents.js";
 import { isSlugReserved, uniqueClubSlug } from "./club-slug.js";
@@ -39,17 +40,6 @@ const PDF = Buffer.from("%PDF-1.4\n%deletion test\n");
 
 type Row = Record<string, unknown>;
 const rowsOf = async (query: ReturnType<typeof sql>): Promise<Row[]> => (await db.execute(query)).rows as Row[];
-
-/** Every (table, column) that points at a club by name. */
-async function clubColumns(): Promise<Array<{ table: string; column: string }>> {
-  const rows = await rowsOf(sql`
-    SELECT c.table_name AS "table", c.column_name AS "column"
-    FROM information_schema.columns c
-    JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name AND t.table_type = 'BASE TABLE'
-    WHERE c.table_schema = 'public' AND c.column_name ~ '(^|_)(club|organization)_id$'
-    ORDER BY 1, 2`);
-  return rows as Array<{ table: string; column: string }>;
-}
 
 /** Column names (per table) with a foreign key to `organization(id)` that cascades. */
 async function cascadingColumns(): Promise<Set<string>> {
@@ -210,6 +200,8 @@ describe("club deletion job end to end (Wave 18 B4)", () => {
     expect(files.some((key) => existsSync(path.join(UPLOADS_DIR, key)))).toBe(false);
     expect(await db.query.organization.findFirst({ where: eq(organization.id, clubId) })).toBeTruthy();
     expect((await db.select().from(session).where(eq(session.activeOrganizationId, clubId))).length).toBe(0);
+    // The person stays signed in (a second club may exist), only the active club is gone.
+    expect((await db.select().from(session).where(eq(session.id, `sess-${suffix}`)))[0]).toMatchObject({ userId: ownerUserId, activeOrganizationId: null });
     await expect(cancelClubDeletion({ clubId, userId: ownerUserId })).rejects.toMatchObject({ details: { code: "deletion_running" } });
   }, 120_000);
 

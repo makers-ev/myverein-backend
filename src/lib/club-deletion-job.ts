@@ -17,7 +17,9 @@ import { mediaFiles } from "../db/schema/media-files.js";
 import { consentPurposes, consentRecords, consentTexts } from "../db/schema/privacy.js";
 import { writeAudit } from "./audit.js";
 import { sha256Hex } from "./club-deletion.js";
+import { stopClubJobs } from "./club-deletion-club-jobs.js";
 import { eraseRegistrations, registrationIdsOf } from "./club-deletion-registration.js";
+import { deletionLeftovers } from "./club-deletion-verify.js";
 import { enqueue } from "./jobs/queue.js";
 import type { JobContext } from "./jobs/registry.js";
 import { logger } from "./logger.js";
@@ -66,12 +68,6 @@ export const deletionBackoffMs = (attempts: number): number => Math.min(BACKOFF_
 export const EXPLICIT_DELETION_TABLES: Readonly<Record<string, string>> = {
   audit_log: "step audit: deleted by club_id / subject_id / payload after the tombstone was written (no foreign key: the trail outlives the club)",
   club_registrations: "step registration: proof documents, audit rows, admin notifications and mails deleted, the row anonymised (SET NULL on the club, applicant and master data cleared)",
-};
-
-/** Tables that keep the club id ON PURPOSE: the deletion log itself (decision D8, plain id without foreign key, metadata only). */
-export const RETAINED_BY_DESIGN: Readonly<Record<string, string>> = {
-  club_deletion_requests: "the deletion log: status, dates, step; `reason` and `snapshot` are cleared when the job is done",
-  club_deletion_proposals: "platform proposal of a deletion (four eyes): ids, status and the reason of the admin, kept like the log",
 };
 
 /**
@@ -163,8 +159,9 @@ async function stepLock(req: ClubDeletionRequestRow, now: Date): Promise<boolean
     .where(and(ownedBy(req), sql`${clubDeletionRequests.scheduledFor} <= ${now}`))
     .returning({ id: clubDeletionRequests.id });
   if (switched.length === 0) return false;
-  // Sessions that work inside this club end; people with a second club sign in again and see only that one.
-  await db.delete(session).where(eq(session.activeOrganizationId, clubId));
+  // Sessions that work inside this club lose it as their active club; people stay signed in (they may have a second club). The club itself
+  // is unreachable from here on (`deletion-gate.ts`, `org-access.ts`), whatever a session says.
+  await db.update(session).set({ activeOrganizationId: null }).where(eq(session.activeOrganizationId, clubId));
   // Feed subscriptions of the club stop at once.
   await db.update(calendarFeedTokens).set({ revokedAt: new Date() }).where(and(eq(calendarFeedTokens.clubId, clubId), isNull(calendarFeedTokens.revokedAt)));
   // Push tokens of accounts that belong to no other club (the tokens are per device and account, not per club).
@@ -177,24 +174,10 @@ async function stepLock(req: ClubDeletionRequestRow, now: Date): Promise<boolean
   return true;
 }
 
-/** Step 2: the queue forgets the club (payloads carry ids of the club, its ballots, announcements and deliveries). The job of this request stays. */
-async function stepJobs(req: ClubDeletionRequestRow): Promise<void> {
-  const clubId = req.clubId;
-  await db.delete(jobs).where(
-    and(
-      sql`${jobs.status} <> 'running'`,
-      sql`${jobs.type} NOT LIKE 'club_deletion%'`,
-      sql`(${jobs.payload}::text LIKE ${"%" + clubId + "%"}
-        OR ${jobs.payload}->>'ballotId' IN (SELECT id::text FROM ballots WHERE club_id = ${clubId})
-        OR ${jobs.payload}->>'announcementId' IN (SELECT id::text FROM club_announcements WHERE club_id = ${clubId})
-        OR ${jobs.payload}->>'deliveryId' IN (SELECT id::text FROM message_deliveries WHERE club_id = ${clubId})
-        OR ${jobs.payload}->>'eventId' IN (SELECT e.id::text FROM events e JOIN calendars c ON c.id = e.calendar_id WHERE c.club_id = ${clubId})
-        OR ${jobs.payload}->>'memberId' IN (SELECT id::text FROM club_members WHERE club_id = ${clubId}))`,
-    ),
-  );
-}
+/** Step 2: the queue forgets the club; a job a worker is executing right now is waited for (`club-deletion-club-jobs.ts`). */
+const stepJobs = (req: ClubDeletionRequestRow, options: RunOptions): Promise<void> => stopClubJobs(req.clubId, { waitMs: options.jobWaitMs, onWait: () => renewLease(req) });
 
-/** Step 3: every file (disk and registry), the archive ZIPs and their rows. */
+/** Step 3: every file (disk and registry), the archive ZIPs and their rows. An I/O error fails the step, the registry row stays for the retry. */
 async function stepFiles(req: ClubDeletionRequestRow): Promise<void> {
   await purgeClubMedia(req.clubId, () => renewLease(req));
   await db.delete(clubArchiveExports).where(eq(clubArchiveExports.clubId, req.clubId));
@@ -248,12 +231,22 @@ async function stepRegistration(req: ClubDeletionRequestRow): Promise<void> {
   await eraseRegistrations([...new Set([...(req.snapshot?.registrationIds ?? []), ...(await registrationIdsOf(req.clubId))])]);
 }
 
-/** Step 8: the organization; the cascade removes every club table, the account memberships and the invitations. Accounts stay. */
-async function stepOrganization(req: ClubDeletionRequestRow): Promise<void> {
+/**
+ * Step 8: the organization; the cascade removes every club table, the account memberships and the invitations. Accounts stay. Jobs and
+ * files are purged once more right before: afterwards a payload like `{ exportId }` or a registry row no longer leads to the club.
+ */
+async function stepOrganization(req: ClubDeletionRequestRow, options: RunOptions): Promise<void> {
+  await stepJobs(req, options);
+  await stepFiles(req);
+  await renewLease(req);
   await db.delete(organization).where(eq(organization.id, req.clubId));
 }
 
-/** Step 9: slug reservation, confirmation to the owner(s), final state, the working snapshot is dropped. */
+/**
+ * Step 9: repeats the purges that something could have written behind (files of an upload that was still running, audit entries, jobs),
+ * then CHECKS that nothing is left (`deletionLeftovers`); if something is, the step fails and the request stays `deleting`. Only then:
+ * slug reservation, confirmation to the owner(s), final state, the working snapshot is dropped.
+ */
 async function stepFinalize(req: ClubDeletionRequestRow): Promise<void> {
   const snap = req.snapshot;
   if (!snap) throw new CodedError("snapshot_missing");
@@ -262,6 +255,13 @@ async function stepFinalize(req: ClubDeletionRequestRow): Promise<void> {
   until.setUTCMonth(until.getUTCMonth() + slugReservationMonths());
   const [tomb] = await db.select({ id: deletedClubs.id }).from(deletedClubs).where(eq(deletedClubs.requestId, req.id)).limit(1);
   if (!tomb) throw new CodedError("tombstone_missing");
+  await stopClubJobs(req.clubId, { onWait: () => renewLease(req) });
+  await purgeClubMedia(req.clubId, () => renewLease(req));
+  await stepAudit(req);
+  await eraseRegistrations(snap.registrationIds ?? []);
+  await db.update(session).set({ activeOrganizationId: null }).where(eq(session.activeOrganizationId, req.clubId));
+  const left = await deletionLeftovers(req);
+  if (left.length > 0) throw new CodedError(`leftovers: ${left.join(", ")}`);
   // The confirmation needs the snapshot (name, owners): queued as a job in the same transaction that clears it.
   await db.transaction(async (tx) => {
     await tx
@@ -281,6 +281,8 @@ export interface RunOptions {
   /** Test hook: runs after a step was persisted; throwing simulates a crash right after it. */
   afterStep?: (step: DeletionStep) => void | Promise<void>;
   now?: Date;
+  /** How long the job step waits for running jobs of the club (default 60 s). */
+  jobWaitMs?: number;
 }
 
 /**
@@ -289,12 +291,12 @@ export interface RunOptions {
  */
 export type RunOutcome = "done" | "skipped" | "cancelled" | "busy";
 
-async function runStep(step: DeletionStep, req: ClubDeletionRequestRow, now: Date): Promise<boolean> {
+async function runStep(step: DeletionStep, req: ClubDeletionRequestRow, now: Date, options: RunOptions): Promise<boolean> {
   switch (step) {
     case "lock":
       return stepLock(req, now);
     case "jobs":
-      await stepJobs(req);
+      await stepJobs(req, options);
       return true;
     case "files":
       await stepFiles(req);
@@ -312,7 +314,7 @@ async function runStep(step: DeletionStep, req: ClubDeletionRequestRow, now: Dat
       await stepRegistration(req);
       return true;
     case "organization":
-      await stepOrganization(req);
+      await stepOrganization(req, options);
       return true;
     case "finalize":
       await stepFinalize(req);
@@ -348,7 +350,7 @@ export async function runClubDeletion(requestId: string, options: RunOptions = {
     for (step of DELETION_STEPS) {
       if (stepIndex(req.step) >= stepIndex(step)) continue;
       await renewLease(req);
-      if (!(await runStep(step, req, now))) {
+      if (!(await runStep(step, req, now, options))) {
         await release(req);
         return "cancelled";
       }

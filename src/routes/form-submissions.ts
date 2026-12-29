@@ -12,6 +12,7 @@ import { mediaFiles } from "../db/schema/media-files.js";
 import type { DbExecutor } from "../lib/club-members.js";
 import { hasClubPermission } from "../lib/club-permissions.js";
 import { notifyApplicationReceived } from "../lib/decision-notify.js";
+import { assertClubNotDeleting, assertClubNotPendingDeletion, deletionsOf } from "../lib/club-deletion-state.js";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "../lib/errors.js";
 import { scheduleLazyCleanup } from "../lib/form-sweeper.js";
 import { applicationPendingError, closeApplicationOfSubmission, createApplicationForSubmission } from "../lib/form-applications.js";
@@ -326,7 +327,7 @@ formSubmissionRoutes.get("/mine", async (c) => {
   // Drafts hold personal (child / health) data: never cached by browsers or proxies.
   c.header("Cache-Control", "private, no-store");
   scheduleLazyCleanup({ userId: c.get("user").id });
-  const rows = await db
+  const found = await db
     .select({ sub: formSubmissions, purpose: forms.purpose, version: formVersions.version, clubName: organization.name, clubSlug: organization.slug })
     .from(formSubmissions)
     .innerJoin(forms, eq(forms.id, formSubmissions.formId))
@@ -335,6 +336,9 @@ formSubmissionRoutes.get("/mine", async (c) => {
     .where(eq(formSubmissions.submittedByUserId, c.get("user").id))
     .orderBy(desc(formSubmissions.createdAt), desc(formSubmissions.id))
     .limit(100);
+  // A club that is being deleted right now is unreachable everywhere: its submissions are not listed any more.
+  const deletions = await deletionsOf([...new Set(found.map((r) => r.sub.clubId))]);
+  const rows = found.filter((r) => deletions.get(r.sub.clubId)?.status !== "deleting");
   const shaped = await shapeSubmissions(rows.map((r) => r.sub));
   return c.json({
     data: rows.map((r, i) => ({ ...shaped[i]!, purpose: r.purpose, version: r.version, club: { id: r.sub.clubId, name: r.clubName, slug: r.clubSlug } })),
@@ -344,6 +348,7 @@ formSubmissionRoutes.get("/mine", async (c) => {
 formSubmissionRoutes.get("/:id", async (c) => {
   c.header("Cache-Control", "private, no-store");
   const sub = await loadOwn(db, c.req.param("id"), c.get("user").id);
+  await assertClubNotDeleting(sub.clubId);
   const pinned = await loadPinned(db, sub.formVersionId);
   const current = await findCurrentForm(sub.clubId, PURPOSE);
   const [shaped] = await shapeSubmissions([sub]);
@@ -367,6 +372,7 @@ formSubmissionRoutes.delete("/:id", discardLimiter, async (c) => {
   const userId = c.get("user").id;
   const purge = await db.transaction(async (tx) => {
     const sub = await loadOwn(tx, c.req.param("id"), userId, true);
+    await assertClubNotDeleting(sub.clubId, tx);
     if (sub.status !== "draft") throw new ConflictError("Only a draft can be deleted", { details: { code: "submission_not_deletable", status: sub.status } });
     const files = await loadFiles(tx, [sub.id]);
     const keys = await removeFiles(tx, files.map((f) => f.file));
@@ -389,6 +395,7 @@ formSubmissionRoutes.patch("/:id", jsonLimit, zValidator("json", patchSchema, va
 
   const result = await db.transaction(async (tx) => {
     const sub = await loadOwn(tx, c.req.param("id"), userId, true);
+    await assertClubNotPendingDeletion(sub.clubId, tx); // Wave 18: no new personal data for a club that is about to be deleted
     assertDraft(sub);
     const { target, repinned } = await resolveTarget(tx, sub, body.formVersionId);
     const fields = target.version.fields as FormField[];
@@ -464,6 +471,7 @@ formSubmissionRoutes.post(
     const id = c.req.param("id");
     // Cheap checks first, before any bytes are parsed or processed: ownership, draft, current version.
     const early = await loadOwn(db, id, userId);
+    await assertClubNotPendingDeletion(early.clubId);
     assertDraft(early);
     const { target: earlyTarget } = await resolveTarget(db, early);
 
@@ -516,6 +524,8 @@ formSubmissionRoutes.post(
     try {
       const created = await db.transaction(async (tx) => {
         const sub = await loadOwn(tx, id, userId, true);
+        // Again under the lock: the deletion may have been requested while the file was processed (the stored file is removed below).
+        await assertClubNotPendingDeletion(sub.clubId, tx);
         assertDraft(sub);
         await lockUserClub(tx, userId, sub.clubId);
         const { target } = await resolveTarget(tx, sub);
@@ -563,6 +573,7 @@ formSubmissionRoutes.delete("/:id/files/:fileId", deleteLimiter, async (c) => {
   const fileId = c.req.param("fileId");
   const purge = await db.transaction(async (tx) => {
     const sub = await loadOwn(tx, c.req.param("id"), userId, true);
+    await assertClubNotDeleting(sub.clubId, tx);
     assertDraft(sub);
     if (!isUuid(fileId)) throw new NotFoundError("File not found");
     const [file] = await tx
@@ -602,6 +613,7 @@ formSubmissionRoutes.get("/:id/files/:fileId", async (c) => {
     viaBoard = true;
     boardRoles = roles;
   }
+  await assertClubNotDeleting(sub.clubId);
   const [file] = await db.select().from(formSubmissionFiles).where(and(eq(formSubmissionFiles.id, fileId), eq(formSubmissionFiles.submissionId, sub.id))).limit(1);
   if (!file) throw new NotFoundError("File not found");
   if (viaBoard) {
@@ -724,6 +736,7 @@ export async function applyWithForm(input: {
         const [existing] = await tx.select().from(clubApplications).where(eq(clubApplications.formSubmissionId, sub.id)).limit(1);
         if (existing) return { application: existing, submission: sub, created: false, warnings: [] };
         // A submitted application without its application row (filed before the two were linked): complete it.
+        await assertClubNotPendingDeletion(clubId, tx);
         await lockUserClub(tx, userId, clubId);
         const pinned = await loadPinned(tx, sub.formVersionId);
         if (sub.onBehalfOf !== "guardian") {
@@ -781,6 +794,7 @@ formSubmissionRoutes.post("/:id/withdraw", async (c) => {
   const purge: string[] = [];
   const withdrawn = await db.transaction(async (tx) => {
     const sub = await loadOwn(tx, c.req.param("id"), userId, true);
+    await assertClubNotDeleting(sub.clubId, tx);
     // A cancellation (austritt) is withdrawn through its exit request, which keeps the member's status consistent.
     const [kind] = await tx.select({ purpose: forms.purpose }).from(forms).where(eq(forms.id, sub.formId)).limit(1);
     if (kind?.purpose !== PURPOSE) throw new ConflictError("This submission belongs to an exit request; withdraw the exit request instead", { details: { code: "submission_not_withdrawable", status: sub.status } });

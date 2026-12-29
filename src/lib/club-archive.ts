@@ -17,6 +17,7 @@ import { ARCHIVE_OWNER, mediaFiles } from "../db/schema/media-files.js";
 import { meetings } from "../db/schema/meetings.js";
 import { consentPurposes, consentRecords, consentTexts } from "../db/schema/privacy.js";
 import { writeAudit } from "./audit.js";
+import { isClubBeingDeleted } from "./club-deletion-state.js";
 import { ConflictError, NotFoundError } from "./errors.js";
 import { clubTimezone } from "./event-notify.js";
 import { buildIcs } from "./ics.js";
@@ -332,10 +333,17 @@ export async function handleArchiveExport(job: JobContext): Promise<void> {
   if (!exportId) return;
   const [row] = await db.select().from(clubArchiveExports).where(eq(clubArchiveExports.id, exportId)).limit(1);
   if (!row || (row.status !== "queued" && row.status !== "running")) return;
+  if (await isClubBeingDeleted(row.clubId)) return;
   await db.update(clubArchiveExports).set({ status: "running" }).where(eq(clubArchiveExports.id, exportId));
   try {
     const built = await buildClubArchive(row.clubId);
+    // The deletion of the club may have started while the ZIP was built: nothing is stored any more.
+    if (await isClubBeingDeleted(row.clubId)) return;
     const media = await storeClubArchive({ buffer: built.buffer, clubId: row.clubId, ownerId: exportId, filename: `vereinsarchiv-${new Date().toISOString().slice(0, 10)}.zip`, uploadedBy: row.requestedBy });
+    if (await isClubBeingDeleted(row.clubId)) {
+      await deleteMedia(media.storageKey, row.clubId);
+      return;
+    }
     const now = new Date();
     // Only one finished archive per club stays around: the earlier ones go away now.
     const older = await db.select({ id: clubArchiveExports.id, key: clubArchiveExports.storageKey }).from(clubArchiveExports).where(and(eq(clubArchiveExports.clubId, row.clubId), eq(clubArchiveExports.status, "ready"), ne(clubArchiveExports.id, exportId)));

@@ -452,6 +452,25 @@ export async function sweepOrphanFiles(clubIds: readonly string[], now = Date.no
   return removed;
 }
 
+/**
+ * Storage prefixes of clubs that were deleted: normally nothing is there (the deletion checks it), a write that was still running at that
+ * moment could have left a file. Only for ids whose organization is gone. Returns the number of prefixes removed.
+ */
+export async function sweepDeletedClubFiles(deletedClubIds: readonly string[]): Promise<number> {
+  let removed = 0;
+  for (const clubId of deletedClubIds) {
+    try {
+      for (const prefix of await existingStoragePrefixes(clubStoragePrefixes(clubId))) {
+        await removePrefix(prefix);
+        removed += 1;
+      }
+    } catch (err) {
+      logger.error({ errCode: (err as { code?: unknown }).code }, "[media] failed to remove files of a deleted club");
+    }
+  }
+  return removed;
+}
+
 /** Starts the sweep now and then hourly; the timer does not keep the process alive. */
 export function startMediaSweeper(intervalMs = 60 * 60 * 1000): () => void {
   const run = () => sweepUnattachedUploads().then((n) => (n > 0 ? logger.info({ removed: n }, "[media] swept unused uploads") : undefined)).catch((err) => logger.error({ err }, "[media] sweep failed"));
