@@ -16,6 +16,9 @@ const EXEMPT: RegExp[] = [
   /\/erasure(?:-request|\/plan|\/execute)$/,
   /^(?:POST|PATCH) \/data-subject-requests/,
   /^DELETE \/club-members\/[^/]+\/consents\/[^/]+$/,
+  // Leaving MyVerein with the data must not depend on accepting a contract: request / cancel the deletion, club archive.
+  /^(?:POST|DELETE) \/clubs\/[^/]+\/deletion(?:\/preview)?$/,
+  /^POST \/clubs\/[^/]+\/archive-export$/,
   // Self-service of the person themself (and their guardian) never depends on the club's contract with us:
   /^PATCH \/club-members\/me$/, // own master data (rectification, Art. 16)
   /^PUT \/club-members\/[^/]+\/visibility$/, // who may see the own contact data

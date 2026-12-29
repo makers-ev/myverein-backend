@@ -1,6 +1,6 @@
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 
-import { isClubSuspended } from "../club-platform.js";
+import { isClubSuspended, sentWhileSuspended } from "../club-platform.js";
 import { organization } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
 import { clubSettings } from "../../db/schema/club-settings.js";
@@ -44,7 +44,7 @@ export async function handleEmailDelivery(job: JobContext): Promise<void> {
     return;
   }
   // Wave 15 B7: mails still queued when the club was suspended are not sent.
-  if (delivery.clubId && (await isClubSuspended(delivery.clubId))) {
+  if (delivery.clubId && !sentWhileSuspended(delivery.eventKey) && (await isClubSuspended(delivery.clubId))) {
     await db.update(messageDeliveries).set({ status: "skipped", errorCode: "club_suspended" }).where(open);
     return;
   }
