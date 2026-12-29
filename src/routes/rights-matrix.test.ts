@@ -24,6 +24,7 @@ import { CLUB_ROLE_TYPES, clubPermissionsFor } from "../lib/club-permissions.js"
 import { toAppError } from "../lib/errors.js";
 import { adminBetaRequestRoutes } from "./admin-beta-requests.js";
 import { publicBetaRequestRoutes } from "./public-beta-requests.js";
+import { adminClubDeletionRoutes } from "./admin-club-deletions.js";
 import { adminClubRegistrationRoutes } from "./admin-club-registrations.js";
 import { adminClubRoutes } from "./admin-clubs.js";
 import { adminUserRoutes } from "./admin-users.js";
@@ -149,6 +150,7 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/retention-policies", "retentionPolicyRoutes", retentionPolicyRoutes],
   ["/admin/notifications", "adminNotificationRoutes", adminNotificationRoutes],
   ["/admin/notification-templates", "adminNotificationTemplateRoutes", adminNotificationTemplateRoutes],
+  ["/admin/club-deletions", "adminClubDeletionRoutes", adminClubDeletionRoutes],
   ["/admin/club-registrations", "adminClubRegistrationRoutes", adminClubRegistrationRoutes],
   ["/admin/beta-requests", "adminBetaRequestRoutes", adminBetaRequestRoutes],
   ["/club-registrations", "clubRegistrationRoutes", clubRegistrationRoutes],
