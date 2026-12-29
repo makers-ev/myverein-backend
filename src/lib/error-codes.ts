@@ -24,4 +24,5 @@ export const ERROR_CODES: Record<ErrorCode, { status: number; meaning: string }>
   DPA_REQUIRED: { status: 403, meaning: "The club has not accepted the processor agreement (AV-Vertrag) yet; writing is locked" },
   QUERY_TOO_SHORT: { status: 400, meaning: "Search text too short: 2 characters for the club search inside a club, 3 (name) / 2 (city) for the public club search (`details.code = query_too_short`)" },
   CLUB_SUSPENDED: { status: 403, meaning: "The club was suspended by the platform; every club route is locked. `details: { code: \"club_suspended\", suspendedAt, note }` (`note` = the text for members, may be null)" },
+  CLUB_DELETION_PENDING: { status: 403, meaning: "The club is in the grace period before its deletion (or being deleted); every WRITING route except cancelling the deletion, the archive export and the rights of data subjects is locked. `details: { code: \"club_deletion_pending\", scheduledFor, status }`" },
 };

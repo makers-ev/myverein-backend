@@ -13,6 +13,9 @@ import { clubMembers } from "../db/schema/club-members.js";
 import { clubRoles } from "../db/schema/club-roles.js";
 import { clubSettings } from "../db/schema/club-settings.js";
 import { clubPlatformStatus } from "../db/schema/club-platform.js";
+import { clubArchiveExports } from "../db/schema/club-archive.js";
+import { clubDeletionRequests } from "../db/schema/club-deletion.js";
+import { DELETION_GATE_EXEMPT } from "../middleware/deletion-gate.js";
 import { inventoryItems, inventoryLoans } from "../db/schema/inventory.js";
 import { calendars } from "../db/schema/calendars.js";
 import { calendarVisibility } from "../db/schema/calendar-visibility.js";
@@ -27,6 +30,7 @@ import { adminUserRoutes } from "./admin-users.js";
 import { clubStatsRoutes } from "./club-stats.js";
 import { clubOverviewRoutes } from "./club-overview.js";
 import { clubLinkRoutes } from "./club-links.js";
+import { clubDeletionRoutes } from "./club-deletion.js";
 import { clubSetupRoutes } from "./club-setup.js";
 import { clubExitRequestRoutes } from "./club-exit-requests.js";
 import { clubAnnouncementRoutes, clubInboxRoutes } from "./club-announcements.js";
@@ -141,6 +145,7 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/clubs", "clubOverviewRoutes", clubOverviewRoutes],
   ["/clubs", "clubSetupRoutes", clubSetupRoutes],
   ["/clubs", "clubLinkRoutes", clubLinkRoutes],
+  ["/clubs", "clubDeletionRoutes", clubDeletionRoutes],
   ["/retention-policies", "retentionPolicyRoutes", retentionPolicyRoutes],
   ["/admin/notifications", "adminNotificationRoutes", adminNotificationRoutes],
   ["/admin/notification-templates", "adminNotificationTemplateRoutes", adminNotificationTemplateRoutes],
@@ -981,6 +986,53 @@ describe("rights matrix (deny-by-default for the implicit role mitglied)", () =>
       await db.delete(clubPlatformStatus).where(eq(clubPlatformStatus.clubId, clubId));
     }
   }, 180_000);
+  // Wave 18 B3: while the deletion of the club is announced, EVERY writing route behind clubGuard is locked with 403
+  // CLUB_DELETION_PENDING except the exemptions (DELETION_GATE_EXEMPT: cancel, preview, archive export, rights of data subjects,
+  // own self-service). Reads are never locked. The owner calls everything, so a missing lock cannot hide behind a permission 403.
+  it("locks every writing clubGuard route of a club in the deletion grace period except the exemptions (Wave 18 B3)", async () => {
+    await db.insert(clubDeletionRequests).values({ clubId, status: "requested", scheduledFor: new Date(Date.now() + 30 * 86_400_000) });
+    try {
+      const routes = [...new Set(app.routes.filter((r) => r.method !== "ALL").map((r) => `${r.method} ${r.path}`))];
+      const locked: string[] = [];
+      const exempt: string[] = [];
+      const problems: string[] = [];
+      for (const key of routes) {
+        const [method, path] = key.split(" ") as [string, string];
+        if (!WRITE_METHODS.includes(method)) continue;
+        if (Object.keys(SUSPENSION_EXEMPT).some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) continue;
+        const filled = fillParams(path.replace(":clubId", clubId));
+        const isExempt = DELETION_GATE_EXEMPT.some((re) => re.test(`${method} ${filled}`));
+        // Cancelling would end the very state under test: its exemption is asserted by the pattern and by club-deletion.test.ts.
+        if (key === "DELETE /clubs/:clubId/deletion") {
+          expect(isExempt, key).toBe(true);
+          continue;
+        }
+        const res = await req(filled, cookieFounder, { method, body: SAMPLE_BODIES[key] ?? {} });
+        const body = (await res.json().catch(() => null)) as { error?: { code?: string } } | null;
+        const isLocked = res.status === 403 && body?.error?.code === "CLUB_DELETION_PENDING";
+        if (isExempt) {
+          exempt.push(key);
+          if (isLocked) problems.push(`${key} is exempt but answered CLUB_DELETION_PENDING`);
+        } else {
+          locked.push(key);
+          if (!isLocked) problems.push(`${key} -> ${res.status} ${body?.error?.code ?? ""} (not locked)`);
+        }
+      }
+      expect(problems, problems.join("\n")).toEqual([]);
+      expect(locked.length).toBeGreaterThan(100);
+      // The exemptions that really exist as routes (a stale pattern would silently exempt nothing).
+      for (const key of ["POST /clubs/:clubId/archive-export", "POST /clubs/:clubId/deletion/preview", "POST /club-exit-requests", "PATCH /club-members/me", "POST /club-members/:id/data-export"]) {
+        expect(exempt, key).toContain(key);
+      }
+      // Reading stays open for everybody.
+      expect((await req("/club-members", cookiePlain)).status).toBe(200);
+      expect((await req("/meetings", cookieFounder)).status).toBe(200);
+      expect((await req(`/clubs/${clubId}/deletion`, cookiePlain)).status).toBe(200);
+    } finally {
+      await db.delete(clubDeletionRequests).where(eq(clubDeletionRequests.clubId, clubId));
+      await db.delete(clubArchiveExports).where(eq(clubArchiveExports.clubId, clubId));
+    }
+  }, 240_000);
   // Wave 15 B2: external logins never reach member data. Every registered route (writes AND reads) is called by a sponsor and a
   // service provider; only their own view, own profile and own inbox (EXTERNAL_ALLOWED) and the non-club routes may answer
   // anything but 403/404 (401 for the admin routes).

@@ -6,6 +6,7 @@ import type { Context } from "hono";
 
 import { db } from "../db/client.js";
 import {
+  ARCHIVE_OWNER,
   mediaFiles,
   UNATTACHED_OWNER,
   type MediaFileRow,
@@ -260,6 +261,56 @@ export async function storeGeneratedPdf(input: StoreGeneratedPdfInput): Promise<
   }
 }
 
+/** Cap of the club archive ZIP (`ARCHIVE_EXPORT_MAX_BYTES`, default 512 MiB): it is built in memory. */
+export function maxArchiveBytes(): number {
+  const n = Number(process.env.ARCHIVE_EXPORT_MAX_BYTES);
+  return Number.isFinite(n) && n >= 1024 ? Math.floor(n) : 512 * 1024 * 1024;
+}
+
+export class ArchiveTooLargeError extends Error {
+  constructor() {
+    super("The club archive exceeds the size limit");
+    this.name = "ArchiveTooLargeError";
+  }
+}
+
+/**
+ * Registers the ZIP archive of a whole club (Wave 18 B3) built by the server: size cap, `PK\x03\x04` magic bytes, registry row
+ * (`owner_type = club_archive`, ALWAYS sensitive and private: only streamed to an authenticated, authorised caller with an audit
+ * entry, never as a signed URL). It is excluded from the storage quota (see `usedBytes`) so a full club can still take its data
+ * along; the cap above and the 7-day expiry bound the space instead.
+ */
+export async function storeClubArchive(input: { buffer: Buffer; clubId: string; ownerId: string; filename: string; uploadedBy: string | null }): Promise<MediaFileRow> {
+  const { buffer } = input;
+  if (buffer.length === 0) throw new ValidationError("Generated archive is empty");
+  if (buffer.length > maxArchiveBytes()) throw new ArchiveTooLargeError();
+  if (!(buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04)) throw new ValidationError("Generated archive is not a ZIP file");
+  const { key } = await putObject({ prefix: `${input.clubId}/archive`, extension: "zip", buffer });
+  try {
+    const [row] = await db
+      .insert(mediaFiles)
+      .values({
+        clubId: input.clubId,
+        storageKey: key,
+        ownerType: ARCHIVE_OWNER,
+        ownerId: input.ownerId,
+        kind: "document",
+        mimeType: "application/zip",
+        sizeBytes: buffer.length,
+        sha256: createHash("sha256").update(buffer).digest("hex"),
+        originalFilename: sanitizeFilename(input.filename),
+        sensitive: true,
+        visibility: "private",
+        uploadedBy: input.uploadedBy,
+      })
+      .returning();
+    return row!;
+  } catch (err) {
+    await discardStoredFile(key);
+    throw err;
+  }
+}
+
 /** Best-effort removal of a file whose registry row never got committed (caller rolled back). */
 export async function discardStoredFile(storageKey: string): Promise<void> {
   await deleteObject(storageKey).catch((err) => logger.error({ err, key: storageKey }, "[media] failed to remove orphaned upload"));
@@ -309,7 +360,7 @@ export async function sweepUnattachedUploads(now = Date.now()): Promise<number> 
 }
 
 /** Namespaces that exist only since the registry (Wave 13): a file there without a registry row is an orphan, never a legacy file. */
-const REGISTRY_ONLY_DIRECTORIES = ["documents", "personal", "generated", "branding"] as const;
+const REGISTRY_ONLY_DIRECTORIES = ["documents", "personal", "generated", "branding", "archive"] as const;
 /** A file younger than this may belong to an upload whose registry row is about to be committed. */
 const ORPHAN_MIN_AGE_MS = 60 * 60 * 1000;
 

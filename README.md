@@ -14,6 +14,7 @@ Clone it, set three environment variables, run `docker compose up`, and you have
 - [Documents and PDF (Wave 13)](#documents-and-pdf-wave-13)
 - [Outreach and platform (Wave 15)](#outreach-and-platform-wave-15)
 - [Club setup progress (Wave 17)](#club-setup-progress-wave-17)
+- [Deleting a club (Wave 18)](#deleting-a-club-wave-18-b1-b3)
 - [Notification catalog](#notification-catalog)
 - [API reference](#api-reference)
 - [Rights and read scoping](#rights-and-read-scoping-wave-7-b7b8)
@@ -1377,6 +1378,8 @@ Committed in `src/db/migrations/`, applied in order by `npm run db:migrate:runti
 | `0068_club-links` | Wave 20, additive: table `club_links` (`club_id` FK `organization` `ON DELETE CASCADE`, `title`, `url`, `category`, `visibility` default `mitglied`, `sort_order`, `created_by` (plain id, no FK), timestamps), index `(club_id, sort_order)` |
 | `0069_beta-requests` | Wave 21, additive: table `beta_requests` (`id`, `name`, `email` lower case, `referral`, `status` `pending` \| `accepting` \| `accepted` \| `declined`, `user_id` FK `user` `ON DELETE SET NULL`, `created_at`, `decided_at`, `decided_by` (plain id, no FK), `credentials_sent_at`, `mail_error` (short code only), `decline_mail_sent`), partial unique index `(email) WHERE status IN ('pending','accepting')` (one open request per address), index `(status, created_at)` |
 | `0070_beta-requests-checks` | Wave 21 review, additive: CHECK `status IN ('pending','accepting','accepted','declined')` and CHECK `email = lower(email)` on `beta_requests` |
+| `0071_club_deletion` | Wave 18 B1, additive: tables `club_deletion_requests` (`club_id` is a plain column WITHOUT a foreign key so the row survives `DELETE FROM organization`; `status` CHECK `requested|cancelled|deleting|deleted|on_hold`, `requested_by` FK `user` set null, `scheduled_for`, `cancelled_at`, `executed_at`, `reason`, `step`, `last_error`, `attempts`; partial unique index: one open request per club), `deleted_clubs` (tombstone: `slug_hash`, `deleted_at`, `request_id` FK restrict, `member_count`, `file_count`, `requested_by_hash`; no names, addresses or member data) and `slug_reservations` (`slug_hash` PK, `until`) |
+| `0072_club_archive_exports` | Wave 18 B3, additive: table `club_archive_exports` (`club_id` FK `organization` cascade, `requested_by`, `status` CHECK `queued|running|ready|failed|expired`, `storage_key` (key into `media_files`, never a URL), `size_bytes`, `file_count`, `error_code`, `created_at`, `finished_at`, `expires_at`), indexes `(club_id, created_at)` and `(status, expires_at)` |
 
 #### Verifying the Wave 7 migrations (B12)
 
@@ -1500,6 +1503,23 @@ Beta users are onboarded without manual work: the website posts the request, a p
 - **Half-created accounts:** Better Auth writes the user row before the credential (not transactional). `accept` passes `emailVerified: true` in `createUser`, and on a failure removes an account that did not exist before the claim and has no credential; foreign complete accounts are never touched.
 - **Public intake caps:** besides the per-client and per-address limits (the address is hashed with an HMAC, not a bare SHA-256) a global cap of new requests per 24 h (`BETA_REQUEST_GLOBAL_LIMIT_PER_DAY`, 200) answers the same `202` but stores nothing (log line with counts only). Double opt-in on the address is **not** built (open, PO decision); both mails therefore say "Falls du keinen Zugang angefragt hast, antworte einfach auf diese Mail oder ignoriere sie."
 - Tests: `src/lib/email-sensitive.test.ts`, `src/routes/beta-requests.test.ts` (public entrance, rights, list, accept incl. sign-in with the mailed password, parallel accept, mail failure + resend, decline, retention), `src/lib/beta-password.test.ts`, `src/lib/beta-mail.test.ts`, rights matrix.
+
+## Deleting a club (Wave 18 B1-B3)
+
+A club owner can have the club's data at MyVerein deleted: request with fresh re-authentication, 30 days grace period with a write lock, club archive (ZIP) to take the data along, cancel at any time. The deletion job itself, the notifications and the platform admin side are later packages (B4-B7); `disableOrganizationDeletion: true` stays. This only deletes the data at MyVerein, it is not the legal dissolution of the club (the UI says so; no legal advice).
+
+- **State model (B1, migration `0071_club_deletion`).** The request IS the state: a club with an open request (`requested`, `on_hold`, `deleting`) is in the grace period; cancelling it (`cancelled`) restores everything because nothing else was changed. `club_deletion_requests.club_id` has no foreign key on purpose (the log must survive deleting the organization), `deleted_clubs` is the tombstone (hashes and counts only, no names), `slug_reservations` holds the 12 months reservation of the old slug (hash only; the slug check does not read it yet, that is part of B4/B5). Decisions: grace period 30 days (D2), open matters shown, never blocking (D4), evidence deleted and registration anonymised later (D5), reservation 12 months (D6), archive for the owner and for the privacy officer (D7), log 6 years, metadata only (D8).
+- **Routes (B2, `src/routes/club-deletion.ts`, `src/lib/club-deletion.ts`).** All behind session + `clubGuard`; asking, previewing and cancelling are the **organization owner only** (`403 details.code owner_required` for everybody else, also a `vorsitz` who is not the owner), `GET` is open to every member and returns state and date only (no reason, no requester).
+  - `POST /clubs/:clubId/deletion/preview`: read-only counts (`members`, `activeMembers`, `documents`, `files`, `fileBytes`), `openItems` (`runningBallots`, `borrowedItems`, `pendingExitRequests`) and `retentionHints` (documents under retention or legal hold, members on legal hold). Never blocks (D4), never contains names.
+  - `POST /clubs/:clubId/deletion`: body `{ confirmName, password, twoFactorCode?, reason? }`. `confirmName` must equal the club name (whitespace-normalised, `422 confirm_name_mismatch`); fresh re-authentication like the acknowledgement confirmation: `password` is verified through Better Auth (`403 reauth_required` / `reauth_failed`), and if the account has two-factor authentication a current TOTP code is required (`403 reauth_2fa_required` / `reauth_2fa_failed`). Creates the request `requested`, `scheduled_for = now + CLUB_DELETION_GRACE_DAYS` (30), `201 { data: { pending, status, scheduledFor, requestedAt } }`; a second request is `409 deletion_already_requested`. `reason` (max 500 characters, internal) never reaches members or the audit log. Rate limit 5 per user and 10 minutes (wrong passwords count; `CLUB_DELETION_RATE_LIMIT`). Audit `club_deletion.request` (ids, date, `hasReason`).
+  - `DELETE /clubs/:clubId/deletion`: cancels a `requested` / `on_hold` request (`404` without one, `409 deletion_running` while `deleting`). Audit `club_deletion.cancel`.
+  - `GET /clubs/:clubId/deletion`: `{ data: { pending, status: none|requested|on_hold|deleting, scheduledFor, requestedAt } }`, `Cache-Control: private, no-store`.
+  - `GET /my-clubs` carries `deletionScheduledFor` (ISO date or `null`) next to `suspended` for the banner.
+- **Write lock (B3, `src/middleware/deletion-gate.ts`, called by `clubGuard` after `dpaGate`).** While a request is `requested` or `on_hold` every WRITING request (`POST`, `PATCH`, `PUT`, `DELETE`) answers `403` with the top-level code **`CLUB_DELETION_PENDING`** and `details: { code: "club_deletion_pending", status, scheduledFor }`; reading stays open. While `deleting`, nothing but `GET` and `DELETE /clubs/:clubId/deletion` is reachable. **Exempt** (`DELETION_GATE_EXEMPT`): the deletion routes (cancel, preview, status, a second request answers its own `409`), the archive export, the rights of data subjects (`/data-export`, `/erasure/plan|execute`, `/erasure-request`, `/data-subject-requests`, revoking a consent) and the self-service writes of the person themself (`PATCH /club-members/me`, `PUT /club-members/:id/visibility`, `DELETE /club-members/me/photo`, `POST /club-exit-requests` and `/:id/withdraw`, `DELETE /absences/:id` and the guardian variant, `/notification-preferences`, `/push-tokens`, `POST /club-inbox/:id/read`). Entry points that bring new people in without `clubGuard` (applications, member and external invitations) refuse with the same code (`assertClubNotPendingDeletion`). Public lead form and guest registrations of events are NOT closed yet (gap).
+- **Club archive (B3, `src/lib/club-archive.ts`).** `POST /clubs/:clubId/archive-export` (owner, or `privacy:manage` + `members:read_sensitive` = vorsitz / stellv. vorsitz; there is no separate `members:export` permission) enqueues the job `club_archive_export` and answers `202` with the export; one build per club at a time (`409 archive_in_progress`), 3 requests per user and 10 minutes. `GET /clubs/:clubId/archive-export` returns the latest export (`status` `queued|running|ready|failed|expired`, `sizeBytes`, `fileCount`, `expiresAt`, `errorCode` `archive_too_large|archive_failed`, `downloadPath` only while downloadable; never a storage key or file URL). `GET /clubs/:clubId/archive-export/:id/download` repeats the permission check and **streams** the ZIP through `streamSensitiveMedia` (audit entry `media.sensitive_access` with reason `club_archive` BEFORE the bytes, `attachment`, `Cache-Control: private, no-store`); it is deliberately not a signed URL because the ZIP holds personal data (CLAUDE.md media rule: sensitive documents are streamed authenticated and audited). The ZIP is stored only by `storeClubArchive` in `src/lib/media.ts` (magic bytes `PK\x03\x04`, size cap, registry row `owner_type = club_archive`, `sensitive = true`, `private`); it does not count against the storage quota (so a full club can still export) but is capped by `ARCHIVE_EXPORT_MAX_BYTES` and removed after `ARCHIVE_EXPORT_TTL_DAYS` (7) by the hourly job `club_archive_sweep` (file + registry tombstone, export `expired`); a newer ready archive replaces the older one. Audit `club_archive.request`.
+  - **Contents:** `LIESMICH.txt`; `verein/` (master data, departments, member categories as CSV); `mitglieder/mitglieder.csv` and `.xlsx` (all master data, formula-escaped); `dokumente/<folder path>/<original file>` (club documents, current version, original bytes via `readRegisteredFile`); `protokolle/` (minutes incl. attendance and resolutions as HTML, from `exportMinutes`); `mitteilungen/` (sent announcements as HTML, escaped); `termine/termine.ics` (`buildIcs`); `abstimmungen/ergebnisse.html` (frozen outcome only, never who voted how); `formulare/<form>-antworten.csv` (submitted answers); `einwilligungen/einwilligungsnachweise.csv` (consent events with text version and hash).
+  - **Gaps:** minutes, announcements and ballot results are HTML (printable, no PDF render yet); personal member storage (`scope = person`), form file uploads, photos and custom profile fields are not in the archive; the ZIP is built in memory (cap `ARCHIVE_EXPORT_MAX_BYTES`, default 512 MiB, larger clubs fail with `archive_too_large`).
+- **Tests:** `src/routes/club-deletion.test.ts` (owner only incl. a non-owner vorsitz, stranger 404, anonymous 401, `confirmName`, fresh password and 2FA, 30-day date, audit without free text, status for every member, `/my-clubs`, lock and cancel restores the club, on hold / running, preview counts without changes, archive permission, job, ZIP contents and path safety, media-layer registration (sensitive, no signed URL, quota exclusion), audited private download, cap, expiry sweep), `src/routes/rights-matrix.test.ts` (new router in the mount list; **lock matrix:** every registered writing clubGuard route answers `CLUB_DELETION_PENDING` except the `DELETION_GATE_EXEMPT` ones, which must not).
 
 ## Documents and PDF (Wave 13)
 
@@ -1842,6 +1862,7 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `DPA_REQUIRED` | 403 | The club has not accepted the processor agreement (AV-Vertrag) yet; writing is locked |
 | `QUERY_TOO_SHORT` | 400 | Search text too short: 2 characters for the club search inside a club, 3 (name) / 2 (city) for the public club search (`details.code = query_too_short`) |
 | `CLUB_SUSPENDED` | 403 | The club was suspended by the platform; every club route is locked. `details: { code: "club_suspended", suspendedAt, note }` (`note` = the text for members, may be null) |
+| `CLUB_DELETION_PENDING` | 403 | The club is in the grace period before its deletion (or being deleted); every WRITING route except cancelling the deletion, the archive export and the rights of data subjects is locked. `details: { code: "club_deletion_pending", scheduledFor, status }` |
 
 **Specific reasons `error.details.code`** (snake_case, stable, found by scanning the source; clients map these to texts, never show `message`):
 
@@ -1868,6 +1889,9 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `approval_meeting_not_held` | 422 | `lib/minutes.ts` |
 | `approval_meeting_not_later` | 422 | `lib/minutes.ts` |
 | `approval_meeting_type_mismatch` | 422 | `lib/minutes.ts` |
+| `archive_forbidden` | 403 | `routes/club-deletion.ts` |
+| `archive_in_progress` | 409 | `lib/club-archive.ts` |
+| `archive_not_ready` | 409 | `routes/club-deletion.ts` |
 | `as_of_in_future` | 409 | `lib/pdf/templates/member-documents.ts`, `lib/pdf/templates/reports.ts` |
 | `assembly_rules_incomplete` | 422 | `lib/assembly-attendance.ts`, `lib/assembly-invitation.ts`, `lib/ballots.ts` |
 | `audience_circular_only` | 422 | `lib/ballots.ts` |
@@ -1905,10 +1929,12 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `closes_at_required` | 422 | `lib/ballots.ts` |
 | `club_already_suspended` | 409 | `routes/admin-clubs.ts` |
 | `club_child_application_limit` | 409 | `lib/form-children.ts` |
+| `club_deletion_pending` | see route | `lib/club-deletion.ts` |
 | `club_not_suspended` | 409 | `routes/admin-clubs.ts` |
 | `club_quota` | 422 | `lib/media.ts` |
 | `club_suspended` | see route | `lib/club-platform.ts` |
 | `companions_not_allowed` | 422 | `lib/event-registration.ts` |
+| `confirm_name_mismatch` | 422 | `lib/club-deletion.ts` |
 | `conflicting_keys` | 422 | `routes/club-setup.ts` |
 | `consent_not_available` | 409 | `lib/consent.ts` |
 | `consent_not_for_guardian` | 403 | `routes/member-consents.ts` |
@@ -1929,6 +1955,8 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `custom_field_limit` | 409 | `routes/member-fields.ts` |
 | `decision_busy` | 409 | `lib/form-applications.ts`, `routes/club-applications.ts` |
 | `default_calendar_required` | see route | `routes/calendars.ts` |
+| `deletion_already_requested` | 409 | `lib/club-deletion.ts`, `routes/club-deletion.ts` |
+| `deletion_running` | 409 | `lib/club-deletion.ts` |
 | `department_not_allowed` | 422 | `lib/elections.ts` |
 | `department_required` | 422 | `lib/elections.ts` |
 | `document_not_available` | 409 | `routes/acknowledgements.ts` |
@@ -2055,6 +2083,7 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `option_in_use` | 409 | `routes/member-fields.ts` |
 | `out_of_bounds` | 422 | `routes/retention-policies.ts` |
 | `owner_protected` | 409 | `lib/member-invites.ts`, `lib/member-protection.ts` |
+| `owner_required` | 403 | `lib/club-deletion.ts` |
 | `party_size_unavailable` | 409 | `lib/event-guests.ts`, `lib/event-registration.ts` |
 | `party_too_large` | 422 | `lib/event-guests.ts`, `lib/event-registration.ts` |
 | `period_too_long` | 422 | `lib/absences.ts` |
@@ -2070,8 +2099,10 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `range_too_long` | 422 | `routes/event-availability-hints.ts` |
 | `rate_overlap` | 409 | `routes/time-tracking.ts` |
 | `reason_required` | 409, 422 | `lib/ballots.ts`, `routes/data-subject-requests.ts`, `routes/event-attendance.ts`, `routes/member-privacy.ts` |
-| `reauth_failed` | 403 | `routes/acknowledgements.ts` |
-| `reauth_required` | 403 | `routes/acknowledgements.ts` |
+| `reauth_2fa_failed` | 403 | `lib/club-deletion.ts` |
+| `reauth_2fa_required` | 403 | `lib/club-deletion.ts` |
+| `reauth_failed` | 403 | `lib/club-deletion.ts`, `routes/acknowledgements.ts` |
+| `reauth_required` | 403 | `lib/club-deletion.ts`, `routes/acknowledgements.ts` |
 | `registration_closed` | 409 | `lib/event-guests.ts`, `lib/event-registration.ts` |
 | `report_too_large` | 422 | `lib/time-tracking.ts` |
 | `request_exists` | 409 | `routes/event-rides.ts` |
@@ -2306,6 +2337,13 @@ Every client-facing error of this API has the body `{ "error": { "code": "...", 
 | `/clubs/:clubId/links` | POST | session + `clubGuard` (`club_info:write`) | Body `{ title (1-80, clean text), url, category? (default other), visibility? (default mitglied) }`; `url` through `src/lib/safe-external-url.ts` (`422` for `javascript:`, `data:`, `http:`, credentials, ...); appended at the end; `409 link_limit_reached` at 30 links (club-wide advisory lock). Audit `club_link.create` (category, visibility only) |
 | `/clubs/:clubId/links/:linkId` | PATCH, DELETE | session + `clubGuard` (`club_info:write`) | Partial update / delete; a link of another club, an unknown link and a malformed id answer `404`. Audit `club_link.update` (changed field names only) / `club_link.delete` |
 | `/clubs/:clubId/links/order` | PUT | session + `clubGuard` (`club_info:write`) | Body `{ ids }` must list every link of the club exactly once (`422` otherwise); sets `sort_order` to the index. Audit `club_link.reorder` |
+| `/clubs/:clubId/deletion` | GET | session + `clubGuard` (any member) | Wave 18: `{ data: { pending, status, scheduledFor, requestedAt } }` (state and date only), `Cache-Control: private, no-store` |
+| `/clubs/:clubId/deletion/preview` | POST | session + `clubGuard` (owner only) | Wave 18: read-only counts, `openItems`, `retentionHints` of what a deletion would remove; never blocks |
+| `/clubs/:clubId/deletion` | POST | session + `clubGuard` (owner only) | Wave 18: body `{ confirmName, password, twoFactorCode?, reason? }`; fresh re-auth, `confirmName` = club name; creates the request 30 days ahead (`201`), `409 deletion_already_requested`, 5 per user and 10 min. Audit `club_deletion.request` |
+| `/clubs/:clubId/deletion` | DELETE | session + `clubGuard` (owner only) | Wave 18: cancels the request (`404` none, `409 deletion_running`). Audit `club_deletion.cancel` |
+| `/clubs/:clubId/archive-export` | POST | session + `clubGuard` (owner, or `privacy:manage` + `members:read_sensitive`) | Wave 18: starts the club ZIP job, `202`; `409 archive_in_progress`; 3 per user and 10 min. Audit `club_archive.request` |
+| `/clubs/:clubId/archive-export` | GET | same | Wave 18: latest archive (`status`, `sizeBytes`, `fileCount`, `expiresAt`, `errorCode`, `downloadPath`) or `null` |
+| `/clubs/:clubId/archive-export/:id/download` | GET | same | Wave 18: authenticated stream of the ZIP (sensitive media: audit `media.sensitive_access`, `attachment`, `private, no-store`); `409 archive_not_ready`, `404` expired / foreign |
 | `/calendars` | GET | session + `clubGuard` | Every club calendar for a `calendars:write` caller, else only what `src/lib/calendar-visibility.ts` grants. A club with no calendar gets its standard "Vereinskalender" (`isDefault: true`) created on the spot |
 | `/calendars` | POST | session + `clubGuard` (`calendars:write`) | Body `{ name, departmentId?, isDefault?, icalImportUrl? }`. Setting `isDefault` unsets it on every other club calendar in the same transaction (advisory lock per club) |
 | `/calendars/:id` | GET | session + `clubGuard` | 404 unless visible to the caller (write permission or a matching grant) |
@@ -2896,6 +2934,10 @@ All variables live in `.env.example`. Wave 10 B1/B2 (privacy foundation, audit l
 | `MEMBER_CARD_SECRET` | no (recommended) | HMAC key for the QR token of the membership card (`src/lib/member-cards.ts`, Wave 13 B12). Unset falls back to `BETTER_AUTH_SECRET` (a warning is logged in production); set a dedicated value (`openssl rand -hex 32`). **In production a dedicated value must be at least 32 characters (startup fails otherwise)**. **Changing it invalidates every issued card token**, the apps fetch a fresh token on the next online look |
 | `MEMBER_DOCUMENT_MAX_BYTES` | no | Bytes one member may keep in the personal storage, all versions counted (default `209715200` = 200 MiB, minimum 1 000 000); beyond it `409 details.code member_document_bytes`. The document cap is 500 (`member_document_limit`). Both are checked inside the upload transaction under a per-member lock, so parallel uploads cannot overshoot |
 | `MEDIA_QUOTA_BYTES_PER_CLUB` | no | Platform default storage quota per club in bytes over live `media_files` (default `1073741824` = 1 GiB; a platform admin can set a club's own quota, `PATCH /admin/club-storage/:clubId`, stored in `club_settings.storage_quota_bytes`; Wave 13 adds no other variable yet); exceeding it is `422 QUOTA_EXCEEDED` with `details.code = club_quota` |
+| `CLUB_DELETION_GRACE_DAYS` | no | Grace period between the deletion request and the execution in days (default `30`, clamped to 1-90; Wave 18, `src/lib/club-deletion.ts`) |
+| `CLUB_DELETION_RATE_LIMIT` | no | Requests of the deletion per user and 10 minutes, wrong passwords included (default `5`) |
+| `ARCHIVE_EXPORT_TTL_DAYS` | no | Days a finished club archive stays downloadable before the sweep removes it (default `7`, max 30; Wave 18) |
+| `ARCHIVE_EXPORT_MAX_BYTES` | no | Cap of the club archive ZIP, built in memory (default `536870912` = 512 MiB; larger clubs fail with `archive_too_large`) |
 | `WORKER_ENABLED` | no | Runs the job worker inside the API process (default on; only the exact value `false` disables it, then run `npm run start:worker` / `dist/worker.js` separately) |
 | `WORKER_POLL_INTERVAL_MS` / `WORKER_CONCURRENCY` / `WORKER_LEASE_SECONDS` | no | Job worker poll interval (default `2000`), parallel jobs per worker (default `4`), lease before a stuck job is reclaimed (default `300`) |
 | `DELIVERY_RETENTION_DAYS` | no | Days after which the address and content snapshot of finished e-mail deliveries, and the text of read in-app / settled push rows, are wiped by `retention_sweep` (default `90`, 1–3650) |

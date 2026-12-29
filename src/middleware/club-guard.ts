@@ -9,6 +9,7 @@ import { resolveClubRoleTypes } from "../lib/club-access.js";
 import { assertClubNotSuspended } from "../lib/club-platform.js";
 import { externalPathAllowed, isExternalOnly } from "../lib/external-access.js";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../lib/errors.js";
+import { deletionGate } from "./deletion-gate.js";
 import { dpaGate } from "./dpa-gate.js";
 import type { SessionEnv } from "./session-guard.js";
 
@@ -75,6 +76,9 @@ export const clubGuard = createMiddleware<ClubEnv>(async (c: Context, next: Next
 
   // Wave 10 B10: no writing while the club has not accepted the processor agreement (DPA_REQUIRED, grace period).
   await dpaGate(c, clubId);
+
+  // Wave 18 B3: no writing while the club is in the grace period before its deletion (CLUB_DELETION_PENDING).
+  await deletionGate(c, clubId);
 
   await next();
 });

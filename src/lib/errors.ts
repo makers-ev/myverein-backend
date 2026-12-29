@@ -27,7 +27,8 @@ export type ErrorCode =
   | "RECIPIENT_CONFIRMATION_REQUIRED"
   | "DPA_REQUIRED"
   | "QUERY_TOO_SHORT"
-  | "CLUB_SUSPENDED";
+  | "CLUB_SUSPENDED"
+  | "CLUB_DELETION_PENDING";
 
 export interface AppErrorOptions {
   cause?: unknown;
