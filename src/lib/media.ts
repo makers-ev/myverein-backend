@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 
-import { and, eq, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { Context } from "hono";
 
 import { db } from "../db/client.js";
@@ -18,7 +18,7 @@ import { MalformedImageError, stripImageMetadata } from "./image-sanitize.js";
 import { logger } from "./logger.js";
 import { buildMediaUrl, buildPublicMediaUrl } from "./media-url.js";
 import { checkStorageThresholds, effectiveQuotaBytes, platformQuotaBytes, usedBytes } from "./media-quota.js";
-import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, putObject, removePrefix, sanitizeFilename, writeObject } from "./storage.js";
+import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, prefixExists, putObject, removePrefix, sanitizeFilename, writeObject } from "./storage.js";
 import { writeAudit } from "./audit.js";
 import { incCounter } from "./metrics.js";
 
@@ -339,10 +339,30 @@ export async function purgeMediaFile(storageKey: string): Promise<void> {
   await deleteObject(storageKey).catch((err) => logger.error({ err, key: storageKey }, "[media] failed to remove deleted file"));
 }
 
+/** One path segment made of an id: guards the recursive removals below against an empty or climbing value. */
+function idSegment(id: string): string {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(id)) throw new Error("Invalid storage prefix");
+  return id;
+}
+
+/** Every storage prefix that belongs to a club: its own directory and the uploads into its forms (`forms/<club>/<submission>`). */
+export const clubStoragePrefixes = (clubId: string): string[] => [idSegment(clubId), `forms/${idSegment(clubId)}`];
+/** The proof documents of a founding application (belong to no club in the registry). */
+export const registrationStoragePrefix = (registrationId: string): string => `registrations/${idSegment(registrationId)}`;
+
+/**
+ * Removes files, then their registry rows. Unlike `purgeMediaFile` an I/O error is THROWN (the deletion of a club must not forget a
+ * file): the row is still there, so the next run removes it again. A missing file is not an error.
+ */
+async function purgeRowsStrict(rows: ReadonlyArray<{ id: string; key: string }>): Promise<void> {
+  for (const row of rows) await deleteObject(row.key);
+  if (rows.length > 0) await db.delete(mediaFiles).where(inArray(mediaFiles.id, rows.map((r) => r.id)));
+}
+
 /**
  * Wave 18 B4: removes EVERY file of a club -- live files, tombstones, archive ZIPs -- from the disk and the registry, then whatever is left
- * below the club's storage prefix (files that never got a registry row). `onBatch` runs after each batch (lease renewal of the deletion
- * job). Idempotent; returns the number of registry rows removed.
+ * below the storage prefixes of the club (files that never got a registry row). `onBatch` runs after each batch (lease renewal of the
+ * deletion job). Idempotent; throws on an I/O error (the caller retries); returns the number of registry rows removed.
  */
 export async function purgeClubMedia(clubId: string, onBatch?: () => Promise<void>): Promise<number> {
   const BATCH = 200;
@@ -350,20 +370,32 @@ export async function purgeClubMedia(clubId: string, onBatch?: () => Promise<voi
   for (;;) {
     const rows = await db.select({ id: mediaFiles.id, key: mediaFiles.storageKey }).from(mediaFiles).where(eq(mediaFiles.clubId, clubId)).limit(BATCH);
     if (rows.length === 0) break;
-    // File first: if the process dies in between, the row is still there and the next run removes it again.
-    for (const row of rows) await purgeMediaFile(row.key);
-    await db.delete(mediaFiles).where(inArray(mediaFiles.id, rows.map((r) => r.id)));
+    await purgeRowsStrict(rows);
     removed += rows.length;
     await onBatch?.();
   }
-  await removePrefix(clubId);
+  for (const prefix of clubStoragePrefixes(clubId)) await removePrefix(prefix);
   return removed;
 }
 
-/** Wave 18 B4: removes files by key and their registry rows (the proof documents of a club registration, which belong to no club). */
-export async function purgeMediaKeys(keys: readonly string[]): Promise<void> {
-  for (const key of keys) await purgeMediaFile(key);
-  if (keys.length > 0) await db.delete(mediaFiles).where(inArray(mediaFiles.storageKey, [...keys]));
+/** Wave 18 B4: every proof document of a founding application (also removed ones, whose tombstone keeps the file name). Throws on an I/O error. */
+export async function purgeRegistrationMedia(registrationIds: readonly string[]): Promise<void> {
+  for (const id of registrationIds) {
+    const prefix = registrationStoragePrefix(id);
+    const rows = await db
+      .select({ id: mediaFiles.id, key: mediaFiles.storageKey })
+      .from(mediaFiles)
+      .where(or(sql`starts_with(${mediaFiles.storageKey}, ${`${prefix}/`})`, and(eq(mediaFiles.ownerType, "club_registration"), eq(mediaFiles.ownerId, id))));
+    await purgeRowsStrict(rows);
+    await removePrefix(prefix);
+  }
+}
+
+/** Storage prefixes that still exist on the disk (the completion check of the deletion job). */
+export async function existingStoragePrefixes(prefixes: readonly string[]): Promise<string[]> {
+  const found: string[] = [];
+  for (const prefix of prefixes) if (await prefixExists(prefix)) found.push(prefix);
+  return found;
 }
 
 /** Delete = registry tombstone + file. */

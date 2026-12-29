@@ -541,7 +541,7 @@ formSubmissionRoutes.post(
           .values({ submissionId: sub.id, fieldKey, storageKey: media!.storageKey, filename: media!.originalFilename, mimeType: media!.mimeType, sizeBytes: media!.sizeBytes })
           .returning();
         await tx.update(formSubmissions).set({ updatedAt: new Date() }).where(eq(formSubmissions.id, sub.id));
-        await writeAudit(tx, { eventType: "form_submission.file_add", subjectId: sub.id, payload: { fileId: row!.id, fieldKey, userId, via: claim ? "claim" : "upload" } });
+        await writeAudit(tx, { eventType: "form_submission.file_add", clubId: sub.clubId, subjectId: sub.id, payload: { fileId: row!.id, fieldKey, userId, via: claim ? "claim" : "upload" } });
         return { sub, row: row!, kind: media!.kind, urlKey: media!.sensitive ? null : media!.storageKey };
       });
       await purgeAll(purge);
@@ -573,7 +573,7 @@ formSubmissionRoutes.delete("/:id/files/:fileId", deleteLimiter, async (c) => {
     if (!file) throw new NotFoundError("File not found");
     const keys = await removeFiles(tx, [file]);
     await tx.update(formSubmissions).set({ updatedAt: new Date() }).where(eq(formSubmissions.id, sub.id));
-    await writeAudit(tx, { eventType: "form_submission.file_remove", subjectId: sub.id, payload: { fileId, fieldKey: file.fieldKey, userId } });
+    await writeAudit(tx, { eventType: "form_submission.file_remove", clubId: sub.clubId, subjectId: sub.id, payload: { fileId, fieldKey: file.fieldKey, userId } });
     return keys;
   });
   await purgeAll(purge);
@@ -615,7 +615,7 @@ formSubmissionRoutes.get("/:id/files/:fileId", async (c) => {
 
   const reason = viaBoard ? "form_submission:board" : "form_submission:submitter";
   if (media.sensitive) return streamSensitiveMedia(c, media, { accessedBy: userId, subjectId: sub.id, reason });
-  await writeAudit(db, { eventType: "form_submission.file_access", subjectId: sub.id, payload: { fileId: file.id, accessedBy: userId, reason } });
+  await writeAudit(db, { eventType: "form_submission.file_access", clubId: sub.clubId, subjectId: sub.id, payload: { fileId: file.id, accessedBy: userId, reason } });
   return streamMedia(c, media);
 });
 

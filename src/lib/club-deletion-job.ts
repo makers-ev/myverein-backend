@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 
-import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, like, lt, or, sql } from "drizzle-orm";
 
 import { member, organization, session } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
+import { auditLog } from "../db/schema/audit-log.js";
 import { calendarFeedTokens } from "../db/schema/calendar-feed-tokens.js";
 import { clubArchiveExports } from "../db/schema/club-archive.js";
 import { clubDeletionRequests, deletedClubs, slugReservations, type ClubDeletionRequestRow, type DeletionSnapshot } from "../db/schema/club-deletion.js";
 import { clubMembers } from "../db/schema/club-members.js";
-import { clubRegistrationDocuments, clubRegistrations } from "../db/schema/club-registrations.js";
 import { pushTokens } from "../db/schema/communication.js";
 import { documentFolders, documents } from "../db/schema/documents.js";
 import { forms, formSubmissions, formVersions } from "../db/schema/forms.js";
@@ -17,10 +17,11 @@ import { mediaFiles } from "../db/schema/media-files.js";
 import { consentPurposes, consentRecords, consentTexts } from "../db/schema/privacy.js";
 import { writeAudit } from "./audit.js";
 import { sha256Hex } from "./club-deletion.js";
+import { eraseRegistrations, registrationIdsOf } from "./club-deletion-registration.js";
 import { enqueue } from "./jobs/queue.js";
 import type { JobContext } from "./jobs/registry.js";
 import { logger } from "./logger.js";
-import { purgeClubMedia, purgeMediaKeys } from "./media.js";
+import { purgeClubMedia } from "./media.js";
 import { isOwnerRole } from "./member-protection.js";
 import { CodedError, safeErrorSummary } from "./safe-error.js";
 
@@ -63,8 +64,8 @@ export const deletionBackoffMs = (attempts: number): number => Math.min(BACKOFF_
  * cannot slip past the deletion.
  */
 export const EXPLICIT_DELETION_TABLES: Readonly<Record<string, string>> = {
-  audit_log: "step audit: deleted by club_id / subject_id after the tombstone was written (no foreign key: the trail outlives the club)",
-  club_registrations: "step registration: proof documents deleted, the row anonymised (SET NULL on the club, applicant and master data cleared)",
+  audit_log: "step audit: deleted by club_id / subject_id / payload after the tombstone was written (no foreign key: the trail outlives the club)",
+  club_registrations: "step registration: proof documents, audit rows, admin notifications and mails deleted, the row anonymised (SET NULL on the club, applicant and master data cleared)",
 };
 
 /** Tables that keep the club id ON PURPOSE: the deletion log itself (decision D8, plain id without foreign key, metadata only). */
@@ -153,6 +154,7 @@ async function stepLock(req: ClubDeletionRequestRow, now: Date): Promise<boolean
     memberCount: members?.n ?? 0,
     fileCount: files?.n ?? 0,
     ownerUserIds: accounts.filter((a) => isOwnerRole(a.role)).map((a) => a.userId),
+    registrationIds: await registrationIdsOf(clubId),
   };
   // The decisive switch: from here on the club is unreachable.
   const switched = await db
@@ -203,6 +205,8 @@ async function stepRestrict(req: ClubDeletionRequestRow): Promise<void> {
   const clubId = req.clubId;
   await db.delete(consentRecords).where(eq(consentRecords.clubId, clubId));
   await db.delete(consentTexts).where(inArray(consentTexts.purposeId, db.select({ id: consentPurposes.id }).from(consentPurposes).where(eq(consentPurposes.clubId, clubId))));
+  // The audit entries about files of a submission carry its id only (older ones have no club id): they go before the ids are gone.
+  await db.delete(auditLog).where(and(like(auditLog.eventType, "form\\_submission.%"), inArray(auditLog.subjectId, db.select({ id: sql<string>`${formSubmissions.id}::text` }).from(formSubmissions).where(eq(formSubmissions.clubId, clubId)))));
   await db.delete(formSubmissions).where(eq(formSubmissions.clubId, clubId));
   await db.delete(formVersions).where(inArray(formVersions.formId, db.select({ id: forms.id }).from(forms).where(eq(forms.clubId, clubId))));
   await db.delete(documents).where(eq(documents.clubId, clubId));
@@ -228,43 +232,20 @@ async function stepTombstone(req: ClubDeletionRequestRow): Promise<void> {
     .onConflictDoNothing({ target: deletedClubs.requestId });
 }
 
-/** Step 6: the audit trail of the club. The tombstone exists now. */
+/** Step 6: the audit trail of the club, also entries that only mention its id in the payload. The tombstone exists now. */
 async function stepAudit(req: ClubDeletionRequestRow): Promise<void> {
   for (;;) {
     const result = await db.execute(sql`
       DELETE FROM audit_log WHERE id IN (
-        SELECT id FROM audit_log WHERE club_id = ${req.clubId} OR subject_id = ${req.clubId} LIMIT 5000)`);
+        SELECT id FROM audit_log WHERE club_id = ${req.clubId} OR subject_id = ${req.clubId} OR payload::text LIKE ${`%${req.clubId}%`} LIMIT 5000)`);
     if ((result.rowCount ?? 0) < 5000) break;
     await renewLease(req);
   }
 }
 
-/** Step 7: the founding application of the club (decision D5): evidence deleted, the row anonymised (legal form, status and dates stay). */
+/** Step 7: the founding application and everything stored around it before the club existed (decision D5, `club-deletion-registration.ts`). */
 async function stepRegistration(req: ClubDeletionRequestRow): Promise<void> {
-  const regs = await db.select({ id: clubRegistrations.id }).from(clubRegistrations).where(eq(clubRegistrations.clubId, req.clubId));
-  if (regs.length === 0) return;
-  const ids = regs.map((r) => r.id);
-  const docs = await db.select({ key: clubRegistrationDocuments.storageKey }).from(clubRegistrationDocuments).where(inArray(clubRegistrationDocuments.registrationId, ids));
-  await purgeMediaKeys(docs.map((d) => d.key));
-  await db.delete(clubRegistrationDocuments).where(inArray(clubRegistrationDocuments.registrationId, ids));
-  await db
-    .update(clubRegistrations)
-    .set({
-      userId: null,
-      clubName: "(gelöscht)",
-      registerCourt: null,
-      registerNumber: null,
-      street: "",
-      postalCode: "",
-      city: "",
-      websiteUrl: null,
-      reviewNote: null,
-      reviewedBy: null,
-      slugSuggestion: null,
-      clubId: null,
-      anonymizedAt: new Date(),
-    })
-    .where(inArray(clubRegistrations.id, ids));
+  await eraseRegistrations([...new Set([...(req.snapshot?.registrationIds ?? []), ...(await registrationIdsOf(req.clubId))])]);
 }
 
 /** Step 8: the organization; the cascade removes every club table, the account memberships and the invitations. Accounts stay. */

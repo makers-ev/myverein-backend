@@ -82,6 +82,17 @@ export async function removePrefix(prefix: string): Promise<void> {
   await rm(resolveInside(prefix), { recursive: true, force: true });
 }
 
+/** True if anything (a file or a directory, also an empty one) exists at the prefix (same traversal guard); any other error than "missing" is thrown. */
+export async function prefixExists(prefix: string): Promise<boolean> {
+  try {
+    await stat(resolveInside(prefix));
+    return true;
+  } catch (err) {
+    if ((err as { code?: string }).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
 /** Last modification time of a stored file in epoch milliseconds (same traversal guard). */
 export async function objectMtimeMs(key: string): Promise<number> {
   return (await stat(resolveInside(key))).mtimeMs;
