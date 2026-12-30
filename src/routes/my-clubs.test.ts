@@ -69,11 +69,11 @@ describe("GET /my-clubs", () => {
     const res = await app.request("/my-clubs", { headers: { cookie } });
     const body = (await res.json()) as { data: Array<Record<string, unknown>> };
     const club = body.data.find((c) => c.clubId === clubId)!;
-    expect(club).toMatchObject({ clubId, memberId: owner!.id, clubName: `My Clubs Test Club ${suffix}`, slug: `my-clubs-test-${suffix}`, orgRole: "owner", suspended: false, suspension: null });
+    expect(club).toMatchObject({ clubId, memberId: owner!.id, clubName: `My Clubs Test Club ${suffix}`, slug: `my-clubs-test-${suffix}`, orgRole: "owner", suspended: false, suspension: null, deletionScheduledFor: null });
     // Same resolution as clubGuard: the implicit `mitglied` first, then the stored roles.
     expect(club.roleTypes).toEqual(["mitglied", ...(club.roleTypes as string[]).slice(1)]);
     expect([...(club.roleTypes as string[])].sort()).toEqual(["kassenwart", "mitglied", "vorsitz"]);
     // Only the contract keys; no internal ids of the roles.
-    expect(Object.keys(club).sort()).toEqual(["clubId", "clubName", "memberId", "orgRole", "roleTypes", "slug", "suspended", "suspension"]);
+    expect(Object.keys(club).sort()).toEqual(["clubId", "clubName", "deletionScheduledFor", "memberId", "orgRole", "roleTypes", "slug", "suspended", "suspension"]);
   });
 });

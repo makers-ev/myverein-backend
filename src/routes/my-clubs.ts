@@ -5,6 +5,7 @@ import { member, organization } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { clubMembers } from "../db/schema/club-members.js";
 import { resolveClubRoleTypes } from "../lib/club-access.js";
+import { deletionsOf } from "../lib/club-deletion.js";
 import { suspensionsOf } from "../lib/club-platform.js";
 import { effectiveStatus, isLeftStatus, todayBerlin } from "../lib/member-lifecycle.js";
 import { rateLimit } from "../middleware/rate-limit.js";
@@ -42,6 +43,8 @@ myClubRoutes.get("/", async (c) => {
   // Wave 15 B7: clients show the suspension hint before they call a club route (which would answer 403 CLUB_SUSPENDED).
   // `suspension` carries only the note meant for members (never the platform's internal reason).
   const suspensions = await suspensionsOf(visible.map((r) => r.membership.organizationId));
+  // Wave 18 B2: the banner "This club will be deleted on <date>" (state and date only, no reason, no requester).
+  const deletions = await deletionsOf(visible.map((r) => r.membership.organizationId));
   // Wave 17 B4: `slug` and `roleTypes` (the effective club roles, same resolution as `clubGuard`: implicit `mitglied`, no suspended
   // term roles) let the club switcher show the role and link the public page without another call per club.
   const roleTypes = await Promise.all(visible.map(async (r) => (await resolveClubRoleTypes(r.membership, r.membership.organizationId)) ?? []));
@@ -56,6 +59,7 @@ myClubRoutes.get("/", async (c) => {
       orgRole: r.membership.role,
       suspended: s !== null,
       suspension: s ? { since: s.since, note: s.note } : null,
+      deletionScheduledFor: deletions.get(r.membership.organizationId)?.scheduledFor.toISOString() ?? null,
     };
   });
 

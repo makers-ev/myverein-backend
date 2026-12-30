@@ -35,9 +35,8 @@ export const clubRegistrations = pgTable(
   "club_registrations",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
+    // NULL only after the club was deleted (Wave 18 D5): the registration is anonymised, the founder is no longer linked.
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
     clubName: text("club_name").notNull(),
     legalForm: text("legal_form").notNull(),
     registerCourt: text("register_court"),
@@ -59,6 +58,8 @@ export const clubRegistrations = pgTable(
       .defaultNow()
       .$onUpdate(() => new Date()),
     submittedAt: timestamp("submitted_at", { withTimezone: true }),
+    // Set when the club was deleted at MyVerein: only legal form, status and dates are kept (statistics, abuse defence).
+    anonymizedAt: timestamp("anonymized_at", { withTimezone: true }),
   },
   (table) => [
     uniqueIndex("club_registrations_open_user_uidx")

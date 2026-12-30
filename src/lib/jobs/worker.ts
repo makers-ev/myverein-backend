@@ -1,12 +1,13 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 
-import { and, asc, eq, inArray, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 
 import { db } from "../../db/client.js";
 import { jobs, type JobRow } from "../../db/schema/jobs.js";
 import { logger } from "../logger.js";
 import { recordJobRun } from "../metrics.js";
+import { isDatabaseError, safeErrorSummary } from "../safe-error.js";
 import { enqueueRecurring } from "./queue.js";
 import { defaultRegistry, type JobRegistry } from "./registry.js";
 
@@ -24,6 +25,8 @@ export interface WorkerOptions {
   /** How long `stop()` waits for running handlers. */
   drainMs?: number;
   workerId?: string;
+  /** Extra condition on `jobs` for claiming, e.g. one request of a type (integration tests on a shared database). */
+  only?: SQL;
 }
 
 function envInt(name: string, fallback: number, min: number, max: number): number {
@@ -35,8 +38,12 @@ export function backoffDelayMs(attempt: number, baseMs: number, maxMs: number): 
   return Math.min(maxMs, baseMs * 2 ** Math.max(0, attempt - 1));
 }
 
-/** Bounded, single-line error text for `jobs.last_error` (error class + message; handlers must not put personal data in errors). */
+/**
+ * Bounded, single-line error text for `jobs.last_error` (error class + message; handlers must not put personal data in errors). The
+ * message of a database error contains the statement with its parameters, so of those only class and SQLSTATE are kept.
+ */
 function describeError(err: unknown): string {
+  if (isDatabaseError(err)) return safeErrorSummary(err);
   const text = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
   return text.replace(/\s+/g, " ").slice(0, 500);
 }
@@ -68,6 +75,7 @@ export class JobWorker {
   private readonly backoffBaseMs: number;
   private readonly backoffMaxMs: number;
   private readonly drainMs: number;
+  private readonly only: SQL | undefined;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private stopping = false;
@@ -84,6 +92,7 @@ export class JobWorker {
     this.backoffBaseMs = options.backoffBaseMs ?? envInt("JOB_BACKOFF_BASE_SECONDS", 30, 1, 3600) * 1000;
     this.backoffMaxMs = options.backoffMaxMs ?? 60 * 60 * 1000;
     this.drainMs = options.drainMs ?? 10_000;
+    this.only = options.only;
     this.workerId = options.workerId ?? `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
   }
 
@@ -174,7 +183,7 @@ export class JobWorker {
     await db
       .update(jobs)
       .set({ status: "dead", lastError: "lease expired after last attempt", finishedAt: sql`now()`, lockedBy: null, lockedUntil: null, updatedAt: sql`now()` })
-      .where(and(inArray(jobs.type, types), eq(jobs.status, "running"), lte(jobs.lockedUntil, sql`now()`), sql`${jobs.attempts} >= ${jobs.maxAttempts}`));
+      .where(and(inArray(jobs.type, types), eq(jobs.status, "running"), lte(jobs.lockedUntil, sql`now()`), sql`${jobs.attempts} >= ${jobs.maxAttempts}`, this.only));
 
     const due = db
       .select({ id: jobs.id })
@@ -182,6 +191,7 @@ export class JobWorker {
       .where(
         and(
           inArray(jobs.type, types),
+          this.only,
           or(and(inArray(jobs.status, ["queued", "failed"]), lte(jobs.runAt, sql`now()`)), and(eq(jobs.status, "running"), lte(jobs.lockedUntil, sql`now()`))),
         ),
       )

@@ -10,6 +10,7 @@ import { closeDatabase, db } from "../db/client.js";
 import { absenceReports, wardEventResponses } from "../db/schema/absences.js";
 import { auditLog } from "../db/schema/audit-log.js";
 import { calendarVisibility } from "../db/schema/calendar-visibility.js";
+import { clubDeletionRequests } from "../db/schema/club-deletion.js";
 import { calendars } from "../db/schema/calendars.js";
 import { messageDeliveries } from "../db/schema/communication.js";
 import { clubMemberDepartments, clubMembers } from "../db/schema/club-members.js";
@@ -209,6 +210,18 @@ describe("guardian access, absences and field visibility (B4, B5, B12)", () => {
       expect(other.data[0].wards.map((w: Json) => w.wardId)).toEqual([child3]);
       expect((await json(await app.request("/my-wards", { headers: { cookie: g3.cookie } }))).data).toEqual([]);
       expect((await app.request("/my-wards")).status).toBe(401);
+    });
+
+    it("keeps listing a club in the grace period of its deletion and leaves it out while it is being deleted", async () => {
+      const mine = async () => (await json(await app.request("/my-wards", { headers: { cookie: g1.cookie, "x-forwarded-for": randomUUID() } }))).data;
+      const [request] = await db.insert(clubDeletionRequests).values({ clubId, status: "requested", scheduledFor: new Date(Date.now() + 86_400_000) }).returning();
+      try {
+        expect(await mine()).toHaveLength(1);
+        await db.update(clubDeletionRequests).set({ status: "deleting" }).where(eq(clubDeletionRequests.id, request!.id));
+        expect(await mine()).toEqual([]);
+      } finally {
+        await db.delete(clubDeletionRequests).where(eq(clubDeletionRequests.id, request!.id));
+      }
     });
 
     it("answers 404 for every other child, other club, malformed id, expired, unconfirmed and age-ended link", async () => {

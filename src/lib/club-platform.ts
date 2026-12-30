@@ -23,6 +23,12 @@ export async function isClubSuspended(clubId: string): Promise<boolean> {
   return (await suspensionOf(clubId)) !== null;
 }
 
+/**
+ * Messages a suspended club still sends (Wave 18 review W1): the legal notices about the deletion of its data. They come from the
+ * platform, not from the club, and everybody has to learn the date to be able to export their own data in time.
+ */
+export const sentWhileSuspended = (eventKey: string | null): boolean => (eventKey ?? "").startsWith("club_deletion.");
+
 /** Member-facing suspension info of the given clubs (only the note meant for members, never the internal reason). */
 export async function suspensionsOf(clubIds: readonly string[]): Promise<Map<string, { since: Date; note: string | null }>> {
   if (clubIds.length === 0) return new Map();

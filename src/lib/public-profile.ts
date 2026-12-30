@@ -14,6 +14,7 @@ import { events } from "../db/schema/events.js";
 import { locations } from "../db/schema/locations.js";
 import { mediaFiles } from "../db/schema/media-files.js";
 import { sponsors } from "../db/schema/sponsors.js";
+import { openDeletionOf } from "./club-deletion-state.js";
 import { isClubSuspended } from "./club-platform.js";
 import { latestPublishedNotice } from "./privacy-notice.js";
 import { clientIp, envInt } from "./rate-limits.js";
@@ -163,7 +164,8 @@ export async function shapePublicClub(club: { id: string; name: string; slug: st
   ]);
   const urls = await publicMediaUrls(club.id, [...imageKeysOf(content), ...sponsorRows.map((s) => s.logoKey)]);
   const notice = content.leadFormEnabled ? await latestPublishedNotice(club.id) : null;
-  const formOn = content.leadFormEnabled && notice !== null;
+  // The enquiry form closes while the deletion of the club is announced (it would only collect data that is about to be deleted).
+  const formOn = content.leadFormEnabled && notice !== null && (await openDeletionOf(club.id)) === null;
   const url = (key: string | null) => (key ? (urls.get(key) ?? null) : null);
   const departmentList = depts.map((d) => ({ id: d.id, name: d.name }));
   return {
@@ -197,6 +199,8 @@ export async function shapePublicClub(club: { id: string; name: string; slug: st
 export async function liveClubBySlug(slug: string): Promise<{ club: { id: string; name: string; slug: string }; content: PublicProfileContent; indexable: boolean } | null> {
   const [club] = await db.select({ id: organization.id, name: organization.name, slug: organization.slug }).from(organization).where(eq(organization.slug, slug)).limit(1);
   if (!club) return null;
+  // Wave 18: a club whose deletion is running is unreachable for everybody, the public page included.
+  if ((await openDeletionOf(club.id))?.status === "deleting") return null;
   const content = await liveContent(club.id);
   if (!content) return null;
   return { club, content, indexable: (await publicSettings(club.id)).publicIndexingEnabled };
