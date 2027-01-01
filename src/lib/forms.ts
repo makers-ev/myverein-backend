@@ -2,6 +2,7 @@ import { and, asc, eq, isNull } from "drizzle-orm";
 
 import { member } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
+import { assertClubNotPendingDeletion } from "./club-deletion.js";
 import { assertClubNotSuspended } from "./club-platform.js";
 import { clubApplications } from "../db/schema/club-applications.js";
 import { clubMembers, memberCategories } from "../db/schema/club-members.js";
@@ -183,6 +184,8 @@ export async function assertMayApply(executor: DbExecutor, clubId: string, userI
   // oneself or another child is no obstacle. Their account must merely not be a former one (checked by the caller).
   // Wave 15 B7: a club suspended by the platform accepts no applications.
   await assertClubNotSuspended(clubId);
+  // Wave 18 B3: nobody new joins a club whose deletion is announced (403 CLUB_DELETION_PENDING).
+  await assertClubNotPendingDeletion(clubId);
   if (onBehalfOf === "guardian") return;
   const existing = await executor.query.member.findFirst({ where: and(eq(member.organizationId, clubId), eq(member.userId, userId)) });
   if (existing) {

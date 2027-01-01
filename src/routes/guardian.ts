@@ -13,6 +13,7 @@ import { departments } from "../db/schema/departments.js";
 import { eventAttendees } from "../db/schema/event-attendees.js";
 import { events } from "../db/schema/events.js";
 import { locations } from "../db/schema/locations.js";
+import { deletionsOf } from "../lib/club-deletion-state.js";
 import { departmentIdsOf, createAbsence, listAbsencesOf, shapeAbsence, updateAbsence, withdrawAbsence } from "../lib/absences.js";
 import { writeAudit } from "../lib/audit.js";
 import { isUuid } from "../lib/club-members.js";
@@ -48,7 +49,10 @@ myWardsRoutes.use("*", sessionGuard);
 myWardsRoutes.get("/", async (c) => {
   const links = await activeWardLinks(c.get("user").id);
   const byClub = new Map<string, { clubId: string; clubName: string; wards: Array<Record<string, unknown>> }>();
+  // Wave 18: a club that is being deleted right now shows nothing any more (this route has no clubGuard).
+  const deletions = await deletionsOf([...new Set(links.map((l) => l.clubId))]);
   for (const { link, ward, clubId, clubName } of links) {
+    if (deletions.get(clubId)?.status === "deleting") continue;
     const group = byClub.get(clubId) ?? { clubId, clubName, wards: [] };
     const views = await memberConsentViews(clubId, ward.id);
     group.wards.push({

@@ -15,6 +15,7 @@ import { checkClubMemberConsistency } from "../lib/club-members.js";
 import { toAppError } from "../lib/errors.js";
 import { clubApplicationRoutes } from "./club-applications.js";
 import { clubMemberRoutes } from "./club-members.js";
+import { todayBerlin } from "../lib/member-lifecycle.js";
 
 /** Wave 7 review fixes: privacy of write responses, member-number robustness, account removal/re-join, hooks, races. */
 
@@ -29,7 +30,7 @@ app.onError((err, c) => {
 const suffix = Date.now();
 type Actor = { userId: string; cookie: string; email: string };
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => todayBerlin();
 
 async function signUp(label: string): Promise<Actor> {
   const email = `cm-life-${label}-${suffix}@example.com`;

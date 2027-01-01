@@ -12,6 +12,7 @@ import { guardianLinks } from "../db/schema/guardian-links.js";
 import { locations } from "../db/schema/locations.js";
 import { sponsors } from "../db/schema/sponsors.js";
 import { writeAudit } from "./audit.js";
+import { assertClubNotPendingDeletion } from "./club-deletion.js";
 import { assertClubNotSuspended } from "./club-platform.js";
 import { EXTERNAL_ROLE_TYPES, type ExternalRoleType } from "./club-permissions.js";
 import { ensureClubMember, markDetachedMembersLeft } from "./club-members.js";
@@ -98,6 +99,8 @@ async function usableInvite(token: string): Promise<ClubExternalInviteRow> {
   if (!row || inviteStatus(row) !== "pending") throw new NotFoundError(NOT_FOUND, { details: { code: "invite_not_found" } });
   // Wave 15 B7: no new logins for a club suspended by the platform (preview and accept: 403 CLUB_SUSPENDED).
   await assertClubNotSuspended(row.clubId);
+  // Wave 18 B3: nobody new joins a club whose deletion is announced (403 CLUB_DELETION_PENDING).
+  await assertClubNotPendingDeletion(row.clubId);
   return row;
 }
 

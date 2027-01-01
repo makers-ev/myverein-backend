@@ -13,6 +13,8 @@ import { handleSeriesRefill, SERIES_REFILL_INTERVAL_MS, SERIES_REFILL_JOB_TYPE }
 import { GUEST_SWEEP_INTERVAL_MS, GUEST_SWEEP_JOB_TYPE, sweepUnconfirmedGuests } from "../event-guests.js";
 import { handleHelperReminders, HELPER_REMINDER_INTERVAL_MS, HELPER_REMINDER_JOB_TYPE } from "../helper-reminders.js";
 import { DOCUMENT_TRASH_INTERVAL_MS, DOCUMENT_TRASH_JOB_TYPE, handleDocumentTrashPurge, handleMediaOrphanSweep, MEDIA_ORPHAN_SWEEP_INTERVAL_MS, MEDIA_ORPHAN_SWEEP_JOB_TYPE } from "../media-jobs.js";
+import { registerClubDeletionJobs } from "../club-deletion-sweep.js";
+import { ARCHIVE_EXPORT_JOB_TYPE, ARCHIVE_SWEEP_INTERVAL_MS, ARCHIVE_SWEEP_JOB_TYPE, handleArchiveExport, handleArchiveSweep } from "../club-archive.js";
 import { assertCardSecret } from "../member-cards.js";
 import { registerBuiltinTemplates } from "../pdf/templates/index.js";
 import { handleRenderJob, RENDER_JOB_TYPE } from "../pdf/render.js";
@@ -69,6 +71,11 @@ export function registerAllJobs(): void {
   registerRecurringJob({ type: MEDIA_ORPHAN_SWEEP_JOB_TYPE, intervalMs: MEDIA_ORPHAN_SWEEP_INTERVAL_MS }, handleMediaOrphanSweep);
   registerRecurringJob({ type: DOCUMENT_TRASH_JOB_TYPE, intervalMs: DOCUMENT_TRASH_INTERVAL_MS }, handleDocumentTrashPurge);
   registerRetentionTasks();
+  // Wave 18 B3: club archive ZIP (built on request, removed after ARCHIVE_EXPORT_TTL_DAYS).
+  registerJob(ARCHIVE_EXPORT_JOB_TYPE, handleArchiveExport);
+  registerRecurringJob({ type: ARCHIVE_SWEEP_JOB_TYPE, intervalMs: ARCHIVE_SWEEP_INTERVAL_MS }, handleArchiveSweep);
+  // Wave 18 B4/B6: execution of a due club deletion, its notices and the sweeper that starts it.
+  registerClubDeletionJobs();
   // Wave 15 BM: takes the public opt-in back from logos of sponsors whose contract ended (and repairs any drift).
   registerRecurringJob({ type: PUBLIC_MEDIA_SYNC_JOB_TYPE, intervalMs: PUBLIC_MEDIA_SYNC_INTERVAL_MS }, async () => {
     await syncAllPublicMedia();

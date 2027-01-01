@@ -11,6 +11,7 @@ import { daysLeft, isExpiringSoon, sponsorStatus } from "../lib/sponsors.js";
 import { createClub, dropClubs, installErrorHandler, requester } from "./forms-test-support.js";
 import { mediaRoutes } from "./media.js";
 import { sponsorRoutes } from "./sponsors.js";
+import { todayBerlin } from "../lib/member-lifecycle.js";
 
 /**
  * Sponsors and partners (Wave 15 B1): deny-by-default rights (read = board, write = sponsors:write), derived status, logo
@@ -32,7 +33,7 @@ const form = (f: File) => {
   return fd;
 };
 
-const isoOffset = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+const isoOffset = (days: number) => todayBerlin(new Date(Date.now() + days * 86_400_000));
 
 describe("sponsor status (pure)", () => {
   const today = "2026-06-15";

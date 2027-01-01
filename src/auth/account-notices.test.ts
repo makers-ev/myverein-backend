@@ -226,7 +226,7 @@ describe("every write path to email / twoFactorEnabled", () => {
   it("verify-email token flows: the legacy and the confirmed change warn the OLD address even without a session", async () => {
     const legacy = await account("p-legacy");
     const legacyNew = `acn-p-legacy-new-${sfx}@example.test`;
-    await auth.api.verifyEmail({ query: { token: await verifyToken(legacy.email, legacyNew) } });
+    await auth.api.verifyEmail({ query: { token: await verifyToken(legacy.email, legacyNew, { userId: legacy.id }) } });
     let rows = await notices(legacy.id, "email_changed");
     expect(rows).toHaveLength(1);
     expect(rows[0]!.address).toBe(legacy.email);
@@ -234,7 +234,7 @@ describe("every write path to email / twoFactorEnabled", () => {
 
     const confirmed = await account("p-confirmed");
     const confirmedNew = `acn-p-confirmed-new-${sfx}@example.test`;
-    await auth.api.verifyEmail({ query: { token: await verifyToken(confirmed.email, confirmedNew, { requestType: "change-email-verification" }) } });
+    await auth.api.verifyEmail({ query: { token: await verifyToken(confirmed.email, confirmedNew, { requestType: "change-email-verification", userId: confirmed.id }) } });
     rows = await notices(confirmed.id, "email_changed");
     expect(rows).toHaveLength(1);
     expect(rows[0]!.address).toBe(confirmed.email);

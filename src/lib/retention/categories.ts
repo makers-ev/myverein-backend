@@ -345,6 +345,35 @@ export async function clubLeadsOld(ctx: CategoryContext): Promise<CategoryResult
   return { scanned: rows.length, affected: rows.length };
 }
 
+/**
+ * The deletion log of the club deletion (Wave 18 D8): the tombstone (`deleted_clubs`: date, counts, hashes), the request, its
+ * platform events and the platform proposal go `days` (6 years) after the deletion; a cancelled request `days` after the
+ * cancellation. Metadata only, no member data. Expired slug reservations are removed on the way (a reservation past its date is
+ * already ignored by the slug check; this only tidies the table).
+ */
+export async function clubDeletionLogOld(ctx: CategoryContext): Promise<CategoryResult> {
+  const cutoff = cutoffTime(ctx);
+  const dueRequests = sql`
+    SELECT r.id FROM club_deletion_requests r
+    WHERE (r.status = 'deleted' AND r.executed_at < ${cutoff}) OR (r.status = 'cancelled' AND r.cancelled_at < ${cutoff})`;
+  const dueProposals = sql`SELECT p.id FROM club_deletion_proposals p WHERE p.status <> 'pending' AND p.created_at < ${cutoff}`;
+  if (ctx.dryRun) {
+    const [a, b, c] = await Promise.all([
+      db.execute(sql`SELECT count(*)::int AS n FROM (${dueRequests}) due`),
+      db.execute(sql`SELECT count(*)::int AS n FROM (${dueProposals}) due`),
+      db.execute(sql`SELECT count(*)::int AS n FROM slug_reservations WHERE until < ${ctx.now}`),
+    ]);
+    const count = (r: { rows: unknown[] }) => Number((r.rows[0] as { n: number } | undefined)?.n ?? 0);
+    return { scanned: count(a) + count(b) + count(c), affected: 0 };
+  }
+  const proposals = await db.execute(sql`DELETE FROM club_deletion_proposals WHERE id IN (${dueProposals} LIMIT ${BATCH})`);
+  const tombstones = await db.execute(sql`DELETE FROM deleted_clubs WHERE request_id IN (${dueRequests} LIMIT ${BATCH})`);
+  const requests = await db.execute(sql`DELETE FROM club_deletion_requests WHERE id IN (${dueRequests} LIMIT ${BATCH}) AND NOT EXISTS (SELECT 1 FROM deleted_clubs d WHERE d.request_id = club_deletion_requests.id)`);
+  const reservations = await db.execute(sql`DELETE FROM slug_reservations WHERE until < ${ctx.now}`);
+  const n = (proposals.rowCount ?? 0) + (tombstones.rowCount ?? 0) + (requests.rowCount ?? 0) + (reservations.rowCount ?? 0);
+  return { scanned: n, affected: n };
+}
+
 export const categoryRunners = {
   registration_proofs_approved: registrationProofs("approved"),
   registration_proofs_rejected: registrationProofs("rejected"),
@@ -362,4 +391,5 @@ export const categoryRunners = {
   club_leads: clubLeadsOld,
   beta_requests_open: betaRequestsOld("open"),
   beta_requests_accepted: betaRequestsOld("accepted"),
+  club_deletion_log: clubDeletionLogOld,
 } as const satisfies Record<string, (ctx: CategoryContext) => Promise<CategoryResult>>;

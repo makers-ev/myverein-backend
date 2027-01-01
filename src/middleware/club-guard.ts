@@ -6,9 +6,9 @@ import { member } from "../auth/auth-schema.js";
 import { db } from "../db/client.js";
 import { auditContext } from "../lib/audit.js";
 import { resolveClubRoleTypes } from "../lib/club-access.js";
-import { assertClubNotSuspended } from "../lib/club-platform.js";
 import { externalPathAllowed, isExternalOnly } from "../lib/external-access.js";
 import { BadRequestError, ForbiddenError, NotFoundError } from "../lib/errors.js";
+import { deletionGate, suspensionGate } from "./deletion-gate.js";
 import { dpaGate } from "./dpa-gate.js";
 import type { SessionEnv } from "./session-guard.js";
 
@@ -59,8 +59,8 @@ export const clubGuard = createMiddleware<ClubEnv>(async (c: Context, next: Next
   }
 
   // Wave 15 B7: a club suspended by the platform is locked for every club route (after the membership check, so a stranger
-  // still learns nothing about the club).
-  await assertClubNotSuspended(clubId);
+  // still learns nothing about the club). Wave 18: with an open deletion the owner still reaches status, cancel and archive.
+  await suspensionGate(c, clubId);
 
   // Wave 15 B2: external logins (sponsor / dienstleister) reach only their own view; never member data.
   if (isExternalOnly(membership.role, effective) && !externalPathAllowed(c.req.method, c.req.path)) {
@@ -75,6 +75,9 @@ export const clubGuard = createMiddleware<ClubEnv>(async (c: Context, next: Next
 
   // Wave 10 B10: no writing while the club has not accepted the processor agreement (DPA_REQUIRED, grace period).
   await dpaGate(c, clubId);
+
+  // Wave 18 B3: no writing while the club is in the grace period before its deletion (CLUB_DELETION_PENDING).
+  await deletionGate(c, clubId);
 
   await next();
 });

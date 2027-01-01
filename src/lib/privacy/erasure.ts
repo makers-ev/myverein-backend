@@ -77,7 +77,7 @@ export async function blockersOf(tx: DbExecutor, row: ClubMemberRow, subject: Pr
         .from(member)
         .where(and(eq(member.organizationId, account.organizationId), ne(member.id, subject.accountMemberId), sql`',' || replace(${member.role}, ' ', '') || ',' LIKE '%,owner,%'`))
         .limit(1);
-      if (!other) out.push({ code: "sole_owner", message: "This is the only owner of the club: transfer the ownership first" });
+      if (!other) out.push({ code: "sole_owner", message: "This is the only owner of the club: delete the club at MyVerein (Verein löschen) or hand over the chair (Vorsitz übertragen) first" });
     }
   }
   return out;

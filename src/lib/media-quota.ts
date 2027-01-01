@@ -3,7 +3,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { documents, documentVersions } from "../db/schema/documents.js";
 import { clubSettings } from "../db/schema/club-settings.js";
-import { mediaFiles } from "../db/schema/media-files.js";
+import { ARCHIVE_OWNER, mediaFiles } from "../db/schema/media-files.js";
 import { roleTypesWithPermission } from "./club-permissions.js";
 import { logger } from "./logger.js";
 import { notifySafely } from "./notify/dispatcher.js";
@@ -29,12 +29,12 @@ export async function effectiveQuotaBytes(executor: DbExecutor, clubId: string):
   return row?.quota != null && row.quota > 0 ? row.quota : platformQuotaBytes();
 }
 
-/** Bytes of all live files of the club. */
+/** Bytes of all live files of the club (the temporary club archive ZIP does not count: it must stay creatable when the club is full). */
 export async function usedBytes(executor: DbExecutor, clubId: string): Promise<number> {
   const [row] = await executor
     .select({ used: sql<number>`coalesce(sum(${mediaFiles.sizeBytes}), 0)::bigint::float8` })
     .from(mediaFiles)
-    .where(and(eq(mediaFiles.clubId, clubId), isNull(mediaFiles.deletedAt)));
+    .where(and(eq(mediaFiles.clubId, clubId), isNull(mediaFiles.deletedAt), sql`${mediaFiles.ownerType} <> ${ARCHIVE_OWNER}`));
   return Number(row?.used ?? 0);
 }
 
@@ -58,7 +58,7 @@ export async function storageUsage(clubId: string, executor: DbExecutor = db): P
   const rows = await executor
     .select({ ownerType: mediaFiles.ownerType, bytes: sql<number>`coalesce(sum(${mediaFiles.sizeBytes}), 0)::bigint::float8` })
     .from(mediaFiles)
-    .where(and(eq(mediaFiles.clubId, clubId), isNull(mediaFiles.deletedAt)))
+    .where(and(eq(mediaFiles.clubId, clubId), isNull(mediaFiles.deletedAt), sql`${mediaFiles.ownerType} <> ${ARCHIVE_OWNER}`))
     .groupBy(mediaFiles.ownerType);
   const areas: Record<StorageArea, number> = { documents: 0, personal: 0, generated: 0, branding: 0, other: 0 };
   for (const r of rows) areas[AREA_BY_OWNER[r.ownerType] ?? "other"] += Number(r.bytes);

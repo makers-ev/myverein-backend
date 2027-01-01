@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 
-import { and, eq, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { Context } from "hono";
 
 import { db } from "../db/client.js";
 import {
+  ARCHIVE_OWNER,
   mediaFiles,
   UNATTACHED_OWNER,
   type MediaFileRow,
@@ -17,7 +18,7 @@ import { MalformedImageError, stripImageMetadata } from "./image-sanitize.js";
 import { logger } from "./logger.js";
 import { buildMediaUrl, buildPublicMediaUrl } from "./media-url.js";
 import { checkStorageThresholds, effectiveQuotaBytes, platformQuotaBytes, usedBytes } from "./media-quota.js";
-import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, putObject, sanitizeFilename, writeObject } from "./storage.js";
+import { deleteObject, getObject, listObjects, objectMtimeMs, objectSize, openObjectStream, openObjectWriter, prefixExists, putObject, removePrefix, sanitizeFilename, writeObject } from "./storage.js";
 import { writeAudit } from "./audit.js";
 import { incCounter } from "./metrics.js";
 
@@ -260,6 +261,73 @@ export async function storeGeneratedPdf(input: StoreGeneratedPdfInput): Promise<
   }
 }
 
+/** Largest size the `integer` columns (`media_files.size_bytes`) can hold. */
+const MAX_REGISTERED_BYTES = 2_147_483_647;
+
+/** Cap of the club archive ZIP and of its unpacked content (`ARCHIVE_EXPORT_MAX_BYTES`, default 256 MiB, at most 2 GiB). */
+export function maxArchiveBytes(): number {
+  const n = Number(process.env.ARCHIVE_EXPORT_MAX_BYTES);
+  return Number.isFinite(n) && n >= 1024 ? Math.min(MAX_REGISTERED_BYTES, Math.floor(n)) : 256 * 1024 * 1024;
+}
+
+export class ArchiveTooLargeError extends Error {
+  constructor() {
+    super("The club archive exceeds the size limit");
+    this.name = "ArchiveTooLargeError";
+  }
+}
+
+/**
+ * Stores and registers the ZIP archive of a whole club (Wave 18 B3) built by the server: `build` writes it piece by piece, so it never
+ * lies in memory as a whole. Size cap, `PK\x03\x04` magic bytes, registry row (`owner_type = club_archive`, ALWAYS sensitive and
+ * private: only streamed to an authenticated, authorised caller with an audit entry, never as a signed URL). It is excluded from the
+ * storage quota (see `usedBytes`) so a full club can still take its data along; the cap and the 7-day expiry bound the space instead.
+ * When `build` (or anything after it) throws, the partial file is removed and nothing is registered.
+ */
+export async function storeClubArchive<T>(input: { clubId: string; ownerId: string; filename: string; uploadedBy: string | null; build: (write: (chunk: Uint8Array) => Promise<void>) => Promise<T> }): Promise<{ media: MediaFileRow; result: T }> {
+  const writer = await openObjectWriter({ prefix: `${input.clubId}/archive`, extension: "zip" });
+  const hash = createHash("sha256");
+  const magic: number[] = [];
+  let size = 0;
+  try {
+    let result: T;
+    try {
+      result = await input.build(async (chunk) => {
+        size += chunk.length;
+        if (size > maxArchiveBytes()) throw new ArchiveTooLargeError();
+        for (let i = 0; magic.length < 4 && i < chunk.length; i += 1) magic.push(chunk[i]!);
+        hash.update(chunk);
+        await writer.write(chunk);
+      });
+    } finally {
+      await writer.close();
+    }
+    if (size === 0) throw new ValidationError("Generated archive is empty");
+    if (!(magic[0] === 0x50 && magic[1] === 0x4b && magic[2] === 0x03 && magic[3] === 0x04)) throw new ValidationError("Generated archive is not a ZIP file");
+    const [row] = await db
+      .insert(mediaFiles)
+      .values({
+        clubId: input.clubId,
+        storageKey: writer.key,
+        ownerType: ARCHIVE_OWNER,
+        ownerId: input.ownerId,
+        kind: "document",
+        mimeType: "application/zip",
+        sizeBytes: size,
+        sha256: hash.digest("hex"),
+        originalFilename: sanitizeFilename(input.filename),
+        sensitive: true,
+        visibility: "private",
+        uploadedBy: input.uploadedBy,
+      })
+      .returning();
+    return { media: row!, result };
+  } catch (err) {
+    await discardStoredFile(writer.key);
+    throw err;
+  }
+}
+
 /** Best-effort removal of a file whose registry row never got committed (caller rolled back). */
 export async function discardStoredFile(storageKey: string): Promise<void> {
   await deleteObject(storageKey).catch((err) => logger.error({ err, key: storageKey }, "[media] failed to remove orphaned upload"));
@@ -288,6 +356,65 @@ export async function purgeMediaFile(storageKey: string): Promise<void> {
   await deleteObject(storageKey).catch((err) => logger.error({ err, key: storageKey }, "[media] failed to remove deleted file"));
 }
 
+/** One path segment made of an id: guards the recursive removals below against an empty or climbing value. */
+function idSegment(id: string): string {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(id)) throw new Error("Invalid storage prefix");
+  return id;
+}
+
+/** Every storage prefix that belongs to a club: its own directory and the uploads into its forms (`forms/<club>/<submission>`). */
+export const clubStoragePrefixes = (clubId: string): string[] => [idSegment(clubId), `forms/${idSegment(clubId)}`];
+/** The proof documents of a founding application (belong to no club in the registry). */
+export const registrationStoragePrefix = (registrationId: string): string => `registrations/${idSegment(registrationId)}`;
+
+/**
+ * Removes files, then their registry rows. Unlike `purgeMediaFile` an I/O error is THROWN (the deletion of a club must not forget a
+ * file): the row is still there, so the next run removes it again. A missing file is not an error.
+ */
+async function purgeRowsStrict(rows: ReadonlyArray<{ id: string; key: string }>): Promise<void> {
+  for (const row of rows) await deleteObject(row.key);
+  if (rows.length > 0) await db.delete(mediaFiles).where(inArray(mediaFiles.id, rows.map((r) => r.id)));
+}
+
+/**
+ * Wave 18 B4: removes EVERY file of a club -- live files, tombstones, archive ZIPs -- from the disk and the registry, then whatever is left
+ * below the storage prefixes of the club (files that never got a registry row). `onBatch` runs after each batch (lease renewal of the
+ * deletion job). Idempotent; throws on an I/O error (the caller retries); returns the number of registry rows removed.
+ */
+export async function purgeClubMedia(clubId: string, onBatch?: () => Promise<void>): Promise<number> {
+  const BATCH = 200;
+  let removed = 0;
+  for (;;) {
+    const rows = await db.select({ id: mediaFiles.id, key: mediaFiles.storageKey }).from(mediaFiles).where(eq(mediaFiles.clubId, clubId)).limit(BATCH);
+    if (rows.length === 0) break;
+    await purgeRowsStrict(rows);
+    removed += rows.length;
+    await onBatch?.();
+  }
+  for (const prefix of clubStoragePrefixes(clubId)) await removePrefix(prefix);
+  return removed;
+}
+
+/** Wave 18 B4: every proof document of a founding application (also removed ones, whose tombstone keeps the file name). Throws on an I/O error. */
+export async function purgeRegistrationMedia(registrationIds: readonly string[]): Promise<void> {
+  for (const id of registrationIds) {
+    const prefix = registrationStoragePrefix(id);
+    const rows = await db
+      .select({ id: mediaFiles.id, key: mediaFiles.storageKey })
+      .from(mediaFiles)
+      .where(or(sql`starts_with(${mediaFiles.storageKey}, ${`${prefix}/`})`, and(eq(mediaFiles.ownerType, "club_registration"), eq(mediaFiles.ownerId, id))));
+    await purgeRowsStrict(rows);
+    await removePrefix(prefix);
+  }
+}
+
+/** Storage prefixes that still exist on the disk (the completion check of the deletion job). */
+export async function existingStoragePrefixes(prefixes: readonly string[]): Promise<string[]> {
+  const found: string[] = [];
+  for (const prefix of prefixes) if (await prefixExists(prefix)) found.push(prefix);
+  return found;
+}
+
 /** Delete = registry tombstone + file. */
 export async function deleteMedia(storageKey: string, clubId?: string): Promise<void> {
   if (await markMediaDeleted(storageKey, db, clubId)) await purgeMediaFile(storageKey);
@@ -309,7 +436,7 @@ export async function sweepUnattachedUploads(now = Date.now()): Promise<number> 
 }
 
 /** Namespaces that exist only since the registry (Wave 13): a file there without a registry row is an orphan, never a legacy file. */
-const REGISTRY_ONLY_DIRECTORIES = ["documents", "personal", "generated", "branding"] as const;
+const REGISTRY_ONLY_DIRECTORIES = ["documents", "personal", "generated", "branding", "archive"] as const;
 /** A file younger than this may belong to an upload whose registry row is about to be committed. */
 const ORPHAN_MIN_AGE_MS = 60 * 60 * 1000;
 
@@ -337,6 +464,25 @@ export async function sweepOrphanFiles(clubIds: readonly string[], now = Date.no
           }
         }
       }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Storage prefixes of clubs that were deleted: normally nothing is there (the deletion checks it), a write that was still running at that
+ * moment could have left a file. Only for ids whose organization is gone. Returns the number of prefixes removed.
+ */
+export async function sweepDeletedClubFiles(deletedClubIds: readonly string[]): Promise<number> {
+  let removed = 0;
+  for (const clubId of deletedClubIds) {
+    try {
+      for (const prefix of await existingStoragePrefixes(clubStoragePrefixes(clubId))) {
+        await removePrefix(prefix);
+        removed += 1;
+      }
+    } catch (err) {
+      logger.error({ errCode: (err as { code?: unknown }).code }, "[media] failed to remove files of a deleted club");
     }
   }
   return removed;

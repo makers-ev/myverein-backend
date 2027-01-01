@@ -10,6 +10,9 @@ export type MediaVisibility = (typeof MEDIA_VISIBILITIES)[number];
 export const MEDIA_KINDS = ["image", "document"] as const;
 export type MediaKind = (typeof MEDIA_KINDS)[number];
 
+/** `owner_type` of the temporary ZIP archive of a club (Wave 18): sensitive, not counted against the storage quota, removed after a few days. */
+export const ARCHIVE_OWNER = "club_archive";
+
 /** `owner_type` of a freshly uploaded file that no feature row references yet. */
 export const UNATTACHED_OWNER = "unattached";
 
