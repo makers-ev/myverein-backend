@@ -14,6 +14,7 @@ import { jobs } from "../db/schema/jobs.js";
 import { toAppError } from "../lib/errors.js";
 import { clubApplicationRoutes } from "./club-applications.js";
 import { clubMemberRoutes } from "./club-members.js";
+import { todayBerlin } from "../lib/member-lifecycle.js";
 
 /** Wave 7 B5: categories CRUD, status transitions + history, Stichtag derivation, age suggestions, re-join protection. */
 
@@ -29,11 +30,11 @@ const suffix = Date.now();
 type Actor = { userId: string; cookie: string };
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 const iso = (d: Date) => d.toISOString().slice(0, 10);
-const today = () => iso(new Date());
-const daysFromNow = (n: number) => iso(new Date(Date.now() + n * 86_400_000));
+const today = () => todayBerlin();
+const daysFromNow = (n: number) => todayBerlin(new Date(Date.now() + n * 86_400_000));
 const yearsAgo = (years: number, extraDays = 0) => {
-  const d = new Date();
-  return iso(new Date(Date.UTC(d.getUTCFullYear() - years, d.getUTCMonth(), d.getUTCDate() - extraDays)));
+  const [y, m, day] = todayBerlin().split("-").map(Number) as [number, number, number];
+  return iso(new Date(Date.UTC(y - years, m - 1, day - extraDays)));
 };
 
 async function signUp(label: string): Promise<Actor> {

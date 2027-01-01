@@ -12,6 +12,7 @@ import { messageDeliveries } from "../db/schema/communication.js";
 import { toAppError } from "../lib/errors.js";
 import { clubApplicationRoutes } from "./club-applications.js";
 import { clubMemberRoutes } from "./club-members.js";
+import { todayBerlin } from "../lib/member-lifecycle.js";
 
 /**
  * Integration test against a real Postgres (DATABASE_URL): pending-queue
@@ -194,7 +195,7 @@ describe("club-applications decision queue", () => {
     expect(bodyOne.data.member.role).toBe("member");
     expect(bodyOne.data.membership.category).toBe("passiv");
     expect(bodyOne.data.membership.birthDate).toBe("1995-06-07");
-    expect(bodyOne.data.membership.joinedAt).toBe(new Date().toISOString().slice(0, 10));
+    expect(bodyOne.data.membership.joinedAt).toBe(todayBerlin());
     expect(bodyOne.data.membership.memberNumber).toMatch(/^DEMO-\d{4}$/);
 
     // B11: the applicant is told about the decision (mandatory, in-app + e-mail, with the member number)
