@@ -16,6 +16,7 @@ import { ensureClubMember } from "../lib/club-members.js";
 import { toAppError } from "../lib/errors.js";
 import { clubApplicationRoutes } from "./club-applications.js";
 import { clubMemberRoutes } from "./club-members.js";
+import { todayBerlin } from "../lib/member-lifecycle.js";
 
 /**
  * Wave 7 B2/B3: club_members as the member identity (ADR-003). Real Postgres, real Better Auth sessions and two
@@ -179,7 +180,7 @@ describe("club_members foundation (Wave 7 B2/B3)", () => {
         emergencyContactPhone: "0171",
       });
       expect(body.memberNumber).toMatch(/^FOUN-\d{4}$/);
-      expect(body.joinedAt).toBe(new Date().toISOString().slice(0, 10));
+      expect(body.joinedAt).toBe(todayBerlin());
     });
 
     it("validates: category is required, must exist in the club, and a leaving status cannot be assigned", async () => {
