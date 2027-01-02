@@ -6,6 +6,7 @@ import { accountEmailChanges, accountExportRequests } from "../../db/schema/acco
 import { clubMembers } from "../../db/schema/club-members.js";
 import { notificationPreferences, pushTokens } from "../../db/schema/communication.js";
 import { notification, notificationState } from "../../db/schema/notifications.js";
+import { deliveryRetentionDays } from "../delivery-retention.js";
 import { AppError, NotFoundError } from "../errors.js";
 import type { EmailAttachment } from "../email.js";
 
@@ -133,6 +134,7 @@ export async function buildAccountExport(userId: string) {
     notes: [
       "Vereinsdaten: Für die Daten in deinen Vereinen ist der jeweilige Verein verantwortlich. Die Auskunft bekommst du je Verein unter „Mein Datenschutz“ oder direkt beim Vorstand.",
       "Nicht enthalten sind Passwörter, Sicherheitsschlüssel und Zugangstoken sowie Protokolleinträge und frühere Anfragen an die Plattform (Vereinsgründung, Beta-Zugang). Dazu gibt der Plattformbetreiber auf Anfrage Auskunft.",
+      `Ebenfalls gespeichert, aber hier nicht aufgeführt: die Begründung, mit der der Plattformbetreiber eine Kontoauskunft ausgelöst hat (höchstens drei Jahre), und Versandnachweise der Nachrichten, die die Plattform an dich geschickt hat (Art, Zeitpunkt und Status; die E-Mail-Adresse darin höchstens ${deliveryRetentionDays()} Tage). Auch dazu gibt er auf Anfrage Auskunft.`,
     ],
   };
 }

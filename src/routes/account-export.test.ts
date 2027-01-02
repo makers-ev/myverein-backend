@@ -138,6 +138,11 @@ describe("GET /me/account-export", () => {
     expect(data.platformNotifications.find((n: Json) => n.id === notificationIds[0])).toMatchObject({ read: true, toEveryone: false });
   });
 
+  it("names what is stored but not listed: reasons of requests and delivery records with their period", async () => {
+    const notes = (await buildAccountExport(ids.anna!)).notes.join(" ");
+    expect(notes).toMatch(/Begründung.*drei Jahre.*Versandnachweise.*höchstens 90 Tage/);
+  });
+
   it("contains no secrets", async () => {
     const data = await buildAccountExport(ids.anna!);
     const text = JSON.stringify(data);
