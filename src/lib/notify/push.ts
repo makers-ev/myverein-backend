@@ -9,7 +9,7 @@ import { notification } from "../../db/schema/notifications.js";
 import { enqueue } from "../jobs/queue.js";
 import type { JobContext } from "../jobs/registry.js";
 import { logger } from "../logger.js";
-import { optedOutDeliveryIds, withdrawnAnnouncementIds } from "./guards.js";
+import { optedOutDeliveryIds, unbannedUserIds, withdrawnAnnouncementIds } from "./guards.js";
 import { incCounter } from "../metrics.js";
 import type { MailLanguage } from "./i18n.js";
 import { platformPushText } from "./platform-text.js";
@@ -255,7 +255,7 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
     rows = rows.filter((r) => !unconfirmed.includes(r.id));
   }
 
-  // Send-time re-checks: withdrawn/cancelled announcement, or an opt-out since the delivery was queued.
+  // Send-time re-checks: withdrawn/cancelled announcement, an opt-out or (platform notifications) a ban since the delivery was queued.
   const withdrawn = await withdrawnAnnouncementIds(rows.map((r) => r.announcementId));
   const platformTexts = await loadPlatformTexts(rows.filter((r) => r.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY).map((r) => r.refId));
   const optedOut = await optedOutDeliveryIds(rows);
@@ -269,7 +269,11 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
   const suspended = await suspendedClubIds([...new Set(rows.map((r) => r.clubId).filter((v): v is string => !!v))]);
   const skipSuspended = rows.filter((r) => r.clubId !== null && suspended.has(r.clubId) && !sentWhileSuspended(r.eventKey) && !skipWithdrawn.includes(r.id) && !skipOptout.includes(r.id)).map((r) => r.id);
   if (skipSuspended.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "club_suspended" }).where(and(inArray(messageDeliveries.id, skipSuspended), OPEN));
-  const skipped = new Set([...skipWithdrawn, ...skipOptout, ...skipSuspended]);
+  const platformRows = rows.filter((r) => r.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY && !skipWithdrawn.includes(r.id) && !skipOptout.includes(r.id));
+  const unbanned = await unbannedUserIds(platformRows.map((r) => r.userId));
+  const skipBanned = platformRows.filter((r) => !unbanned.has(r.userId ?? "")).map((r) => r.id);
+  if (skipBanned.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "account_banned" }).where(and(inArray(messageDeliveries.id, skipBanned), OPEN));
+  const skipped = new Set([...skipWithdrawn, ...skipOptout, ...skipSuspended, ...skipBanned]);
   rows = rows.filter((r) => !skipped.has(r.id));
   if (rows.length === 0) return;
 

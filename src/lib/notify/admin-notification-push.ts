@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, gt, isNull, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, exists, gt, isNull, sql, type SQL } from "drizzle-orm";
 
 import { user } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
@@ -6,6 +6,7 @@ import { messageDeliveries, pushTokens } from "../../db/schema/communication.js"
 import { notification } from "../../db/schema/notifications.js";
 import { enqueue, type JobExecutor } from "../jobs/queue.js";
 import type { JobContext } from "../jobs/registry.js";
+import { notBanned } from "./guards.js";
 import { loadPrefResolver, pushOffEverywhere } from "./preferences.js";
 import { PUSH_DELIVERIES_PER_JOB } from "./push.js";
 import { ADMIN_NOTIFICATION_PUSH_JOB_TYPE, PLATFORM_CATEGORY, PLATFORM_NOTIFICATION_EVENT_KEY, PUSH_JOB_TYPE, type DeliveryContent } from "./types.js";
@@ -21,7 +22,7 @@ import { ADMIN_NOTIFICATION_PUSH_JOB_TYPE, PLATFORM_CATEGORY, PLATFORM_NOTIFICAT
 
 /** Recipients of a notification: one account, or every account; currently banned accounts cannot sign in and are left out. */
 function recipientFilter(targetUserId: string | null): SQL | undefined {
-  return and(targetUserId === null ? undefined : eq(user.id, targetUserId), or(isNull(user.banned), eq(user.banned, false), lte(user.banExpires, new Date())));
+  return and(targetUserId === null ? undefined : eq(user.id, targetUserId), notBanned());
 }
 
 const hasActiveToken = () => exists(db.select({ one: sql`1` }).from(pushTokens).where(and(eq(pushTokens.userId, user.id), isNull(pushTokens.disabledAt))));

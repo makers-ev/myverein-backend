@@ -255,6 +255,24 @@ describe("POST /admin/notifications with push", () => {
   });
 });
 
+describe("a ban between the fan-out and the send", () => {
+  it("stops the push; an expired ban does not", async () => {
+    const n = await create({ targetUserId: ids.two });
+    await fanOut(n.id);
+    await db.update(user).set({ banned: true, banExpires: null }).where(eq(user.id, ids.two!));
+    await send(n.id);
+    expect((await deliveriesOf(n.id))[0]).toMatchObject({ status: "skipped", errorCode: "account_banned" });
+    expect(mine()).toHaveLength(0);
+
+    await db.update(user).set({ banExpires: new Date(Date.now() - 86_400_000) }).where(eq(user.id, ids.two!));
+    const later = await create({ targetUserId: ids.two });
+    await fanOut(later.id);
+    await send(later.id);
+    expect(mine()).toHaveLength(2);
+    await db.update(user).set({ banned: false, banExpires: null }).where(eq(user.id, ids.two!));
+  });
+});
+
 describe("preference `platform`", () => {
   const put = (preferences: unknown[], clubId?: string) => call(plainCookie, "/notification-preferences", { method: "PUT", body: { preferences, ...(clubId ? { clubId } : {}) } });
 

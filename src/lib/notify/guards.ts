@@ -1,5 +1,6 @@
-import { inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, or, type SQL } from "drizzle-orm";
 
+import { user } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
 import { clubAnnouncements, type MessageDeliveryRow } from "../../db/schema/communication.js";
 import { loadPrefResolver, pushOffEverywhere } from "./preferences.js";
@@ -19,6 +20,19 @@ export async function withdrawnAnnouncementIds(ids: Array<string | null>): Promi
   const rows = await db.select({ id: clubAnnouncements.id, status: clubAnnouncements.status, expiresAt: clubAnnouncements.expiresAt }).from(clubAnnouncements).where(inArray(clubAnnouncements.id, wanted));
   const now = Date.now();
   return new Set(rows.filter((r) => r.status === "cancelled" || (r.expiresAt !== null && r.expiresAt.getTime() <= now)).map((r) => r.id));
+}
+
+/** SQL condition on `user`: not banned right now (a ban that has expired does not count). */
+export function notBanned(): SQL | undefined {
+  return or(isNull(user.banned), eq(user.banned, false), lte(user.banExpires, new Date()));
+}
+
+/** User ids (of `ids`) that exist and are not banned right now. */
+export async function unbannedUserIds(ids: Array<string | null>): Promise<Set<string>> {
+  const wanted = [...new Set(ids.filter((v): v is string => v !== null))];
+  if (wanted.length === 0) return new Set();
+  const rows = await db.select({ id: user.id }).from(user).where(and(inArray(user.id, wanted), notBanned()));
+  return new Set(rows.map((r) => r.id));
 }
 
 /**
