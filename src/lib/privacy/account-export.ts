@@ -2,7 +2,7 @@ import { and, asc, desc, eq, gte, isNull, or } from "drizzle-orm";
 
 import { account, member, organization, session, user } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
-import { accountExportRequests } from "../../db/schema/account-export.js";
+import { accountEmailChanges, accountExportRequests } from "../../db/schema/account-export.js";
 import { clubMembers } from "../../db/schema/club-members.js";
 import { notificationPreferences, pushTokens } from "../../db/schema/communication.js";
 import { notification, notificationState } from "../../db/schema/notifications.js";
@@ -33,6 +33,7 @@ export async function buildAccountExport(userId: string) {
       name: user.name,
       email: user.email,
       emailVerified: user.emailVerified,
+      emailChangedAt: accountEmailChanges.changedAt,
       image: user.image,
       role: user.role,
       banned: user.banned,
@@ -43,6 +44,7 @@ export async function buildAccountExport(userId: string) {
       updatedAt: user.updatedAt,
     })
     .from(user)
+    .leftJoin(accountEmailChanges, eq(accountEmailChanges.userId, user.id))
     .where(eq(user.id, userId));
   if (!person) throw new NotFoundError("User not found");
 

@@ -21,4 +21,16 @@ export const accountExportRequests = pgTable(
   (table) => [index("account_export_requests_user_idx").on(table.userId, table.createdAt), index("account_export_requests_created_idx").on(table.createdAt)],
 );
 
+/**
+ * When the e-mail address of an account last changed (no addresses). Written by the database trigger `account_email_changed` on "user"
+ * (migration 0076) in the transaction of the change, so no code path can change an address without it. Read by the waiting period
+ * of the account export.
+ */
+export const accountEmailChanges = pgTable("account_email_changes", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  changedAt: timestamp("changed_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 export type AccountExportRequestRow = typeof accountExportRequests.$inferSelect;

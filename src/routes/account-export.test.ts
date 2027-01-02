@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { auth } from "../auth/auth.js";
 import { account, organization, session, twoFactor, user, verification } from "../auth/auth-schema.js";
 import { closeDatabase, db } from "../db/client.js";
-import { accountExportRequests } from "../db/schema/account-export.js";
+import { accountEmailChanges, accountExportRequests } from "../db/schema/account-export.js";
 import { auditLog } from "../db/schema/audit-log.js";
 import { clubMembers } from "../db/schema/club-members.js";
 import { clubAnnouncements, messageDeliveries, pushTokens } from "../db/schema/communication.js";
@@ -228,10 +228,33 @@ describe("POST /admin/data-export/:userId", () => {
       new Request(`${base}/api/auth/admin/update-user`, { method: "POST", headers: { cookie: cookies.admin!, origin: "http://localhost:3001", "content-type": "application/json" }, body: JSON.stringify({ userId: ids.moved, data: { email: `grabbed-${sfx}@example.com`, emailVerified: true } }) }),
     );
     expect(res.status).toBe(200);
+    // the new address is unverified although the admin sent `emailVerified: true`
+    expect(await codeOf(await sendExport("admin", ids.moved!))).toBe("email_not_verified");
     await db.update(user).set({ emailVerified: true }).where(eq(user.id, ids.moved!));
+    // the waiting period does not depend on the security notice
+    await db.delete(messageDeliveries).where(and(eq(messageDeliveries.userId, ids.moved!), eq(messageDeliveries.eventKey, "account.email_changed")));
     const refused = await sendExport("admin", ids.moved!);
     expect(refused.status).toBe(409);
     expect(await codeOf(refused)).toBe("email_recently_changed");
+
+    await db.update(accountEmailChanges).set({ changedAt: new Date(Date.now() - 7 * 86_400_000 - 1000) }).where(eq(accountEmailChanges.userId, ids.moved!));
+    expect((await sendExport("admin", ids.moved!)).status).toBe(202);
+  });
+
+  it("records every real change of an address in the same transaction, and nothing else", async () => {
+    const changes = () => db.select().from(accountEmailChanges).where(eq(accountEmailChanges.userId, ids.owner!));
+    await db.update(user).set({ name: "Axp Owner", email: emailOf("owner").toUpperCase() }).where(eq(user.id, ids.owner!));
+    expect(await changes()).toEqual([]);
+    await expect(db.transaction(async (tx) => {
+      await tx.update(user).set({ email: `rolled-back-${sfx}@example.com` }).where(eq(user.id, ids.owner!));
+      throw new Error("rollback");
+    })).rejects.toThrow("rollback");
+    expect(await changes()).toEqual([]);
+    await db.update(user).set({ email: `next-${sfx}@example.com` }).where(eq(user.id, ids.owner!));
+    expect(await changes()).toHaveLength(1);
+    await db.update(user).set({ email: emailOf("owner") }).where(eq(user.id, ids.owner!));
+    expect(await changes()).toHaveLength(1);
+    await db.delete(accountEmailChanges).where(eq(accountEmailChanges.userId, ids.owner!));
   });
 
   it("is refused from an impersonated session, without a mail transport, and above three exports per account and day", async () => {

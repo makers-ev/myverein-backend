@@ -1,9 +1,8 @@
-import { and, eq, gt, lt } from "drizzle-orm";
+import { eq, lt } from "drizzle-orm";
 
 import { user } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
-import { accountExportRequests } from "../../db/schema/account-export.js";
-import { messageDeliveries } from "../../db/schema/communication.js";
+import { accountEmailChanges, accountExportRequests } from "../../db/schema/account-export.js";
 import { writeAudit } from "../audit.js";
 import { ConflictError, NotFoundError, ServiceUnavailableError } from "../errors.js";
 import { notify } from "../notify/dispatcher.js";
@@ -33,12 +32,8 @@ export async function requestAccountExport(input: { userId: string; adminId: str
   const [target] = await db.select({ id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified }).from(user).where(eq(user.id, input.userId));
   if (!target) throw new NotFoundError("User not found");
   if (!target.emailVerified) throw new ConflictError("The e-mail address of this account is not verified", { details: { code: "email_not_verified" } });
-  const [changed] = await db
-    .select({ id: messageDeliveries.id })
-    .from(messageDeliveries)
-    .where(and(eq(messageDeliveries.eventKey, "account.email_changed"), eq(messageDeliveries.userId, target.id), gt(messageDeliveries.createdAt, new Date(Date.now() - EMAIL_CHANGE_COOLDOWN_MS))))
-    .limit(1);
-  if (changed) throw new ConflictError("The e-mail address of this account was changed recently", { details: { code: "email_recently_changed" } });
+  const [changed] = await db.select({ at: accountEmailChanges.changedAt }).from(accountEmailChanges).where(eq(accountEmailChanges.userId, target.id));
+  if (changed && changed.at.getTime() > Date.now() - EMAIL_CHANGE_COOLDOWN_MS) throw new ConflictError("The e-mail address of this account was changed recently", { details: { code: "email_recently_changed" } });
   if (!canSendMail()) throw new ServiceUnavailableError("Mail sending is not configured", { details: { code: "mail_not_configured" } });
   await enforceLimit({ bucket: "account-export.target", subject: target.id, windowMs: DAY_MS, max: PER_ACCOUNT_AND_DAY }, "This account already received several exports today, try again tomorrow");
 
