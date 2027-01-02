@@ -526,6 +526,20 @@
       "when": 1798583702996,
       "tag": "0074_club_deletion_lease_token",
       "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1798911871978,
+      "tag": "0075_account-export-and-push-language",
+      "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1798914428738,
+      "tag": "0076_account-email-changes",
+      "breakpoints": true
     }
   ]
 }

@@ -46,6 +46,7 @@ interface RequestState {
 }
 
 export type HookContext = {
+  path?: string;
   body?: { userId?: unknown };
   query?: { token?: unknown };
   request?: Request;
@@ -103,6 +104,18 @@ export async function rememberBeforeUserUpdate(data: Record<string, unknown>, co
     .where(or(...conditions));
   // The earliest snapshot of a request is kept: a second write in the same request must compare against the original state.
   for (const row of rows) if (!state.snapshots.has(row.id)) state.snapshots.set(row.id, { email: row.email, name: row.name, twoFactorEnabled: Boolean(row.twoFactorEnabled) });
+}
+
+/**
+ * Call from `user.update.before` after `rememberBeforeUserUpdate`: true when a platform admin writes a DIFFERENT address
+ * (`/admin/update-user`). Better Auth would keep `emailVerified`, although nobody proved that the person owns the new one. The
+ * person's own change goes through a verification token on another path and sets the flag itself.
+ */
+export function adminSetsNewEmail(data: Record<string, unknown>, context: HookContext): boolean {
+  if (!context || context.path !== "/admin/update-user" || typeof data.email !== "string") return false;
+  const userId = context.body?.userId;
+  const before = typeof userId === "string" ? states.get(context)?.snapshots.get(userId) : undefined;
+  return before?.email.toLowerCase() !== data.email.toLowerCase();
 }
 
 /** Call from `user.update.after` with the written row. Returns what to announce (and moves the baseline to the written row). */

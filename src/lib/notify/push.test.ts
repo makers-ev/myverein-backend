@@ -7,9 +7,10 @@ import { organization, user } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
 import { messageDeliveries, notificationPreferences, pushTokens } from "../../db/schema/communication.js";
 import { jobs } from "../../db/schema/jobs.js";
+import { notification } from "../../db/schema/notifications.js";
 import { handlePushDelivery, handlePushReceipts, notify, setMailSender, setPushFetch, type PushFetch } from "./index.js";
 import { registry as metricsRegistry } from "../metrics.js";
-import { PUSH_JOB_TYPE, PUSH_RECEIPTS_JOB_TYPE } from "./types.js";
+import { PLATFORM_NOTIFICATION_EVENT_KEY, PUSH_JOB_TYPE, PUSH_RECEIPTS_JOB_TYPE } from "./types.js";
 
 /** Wave 9 B8: push channel via a fetch test double (no network, no SDK). */
 
@@ -26,6 +27,7 @@ const fetchDouble: PushFetch = async (url, init) => {
   const call: Call = { url, headers: init.headers, body: JSON.parse(init.body) };
   calls.push(call);
   const out = respond(call);
+  if (out instanceof DOMException) throw out;
   if (out instanceof Error) return { ok: false, status: 429, json: async () => ({}) };
   return { ok: true, status: 200, json: async () => out };
 };
@@ -196,5 +198,34 @@ describe("push channel (B8)", () => {
     await handlePushDelivery(ctx(PUSH_JOB_TYPE, { deliveryIds: rows.map((r) => r.id) }, 3, 3));
     expect((await pushRows(eventKey))[0]).toMatchObject({ status: "failed", errorCode: "push_failed" });
     expect((await count()) - before).toBe(rows.length);
+  });
+
+  it("repeats a club push after a timeout (only platform notifications are not repeated)", async () => {
+    const eventKey = `t-timeout-${sfx}`;
+    await notify({ clubId, class: "optional", eventKey, recipients: recipients(1), content: { title: "T", body: "B" }, channels: ["in_app", "push"] });
+    const deliveryIds = (await pushRows(eventKey)).map((r) => r.id);
+    respond = () => new DOMException("timeout", "TimeoutError");
+    await expect(handlePushDelivery(ctx(PUSH_JOB_TYPE, { deliveryIds }, 1, 3))).rejects.toThrow("push delivery failed");
+    expect((await pushRows(eventKey))[0]!.status).toBe("queued");
+    respond = allOk;
+    await handlePushDelivery(ctx(PUSH_JOB_TYPE, { deliveryIds }, 2, 3));
+    expect((await pushRows(eventKey))[0]!.status).toBe("sent");
+  });
+
+  it("keeps the later requests of a platform push for the retry when an earlier one stays unclear", async () => {
+    const [n] = await db.insert(notification).values({ kind: "admin", translations: { de: { title: "T", body: "B" } } }).returning({ id: notification.id });
+    const content = { title: "", body: "", template: "notice", category: "platform", class: "optional", urgent: false };
+    const rows = await db.insert(messageDeliveries).values(userIds.map((userId) => ({ eventKey: PLATFORM_NOTIFICATION_EVENT_KEY, refId: n!.id, userId, channel: "push", content }))).returning({ id: messageDeliveries.id });
+    const deliveryIds = rows.map((r) => r.id);
+    const statuses = async () => (await db.select({ s: messageDeliveries.status }).from(messageDeliveries).where(inArray(messageDeliveries.id, deliveryIds))).map((r) => r.s);
+    respond = () => new DOMException("timeout", "TimeoutError");
+    await expect(handlePushDelivery(ctx(PUSH_JOB_TYPE, { deliveryIds }, 1, 3))).rejects.toThrow("push delivery failed");
+    expect((await statuses()).filter((s) => s === "failed")).toHaveLength(50);
+    respond = allOk;
+    await handlePushDelivery(ctx(PUSH_JOB_TYPE, { deliveryIds }, 2, 3));
+    expect((await statuses()).filter((s) => s === "sent")).toHaveLength(USERS - 50);
+    expect(calls.map((c) => c.body.length)).toEqual([100, 20]);
+    await db.delete(messageDeliveries).where(inArray(messageDeliveries.id, deliveryIds));
+    await db.delete(notification).where(eq(notification.id, n!.id));
   });
 });

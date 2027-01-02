@@ -9,14 +9,15 @@ import { enqueue } from "../jobs/queue.js";
 import { handleEmailDelivery } from "./email-job.js";
 import { clubMailLanguage } from "../club-settings.js";
 import { DEFAULT_MAIL_LANGUAGE } from "./i18n.js";
-import { loadPrefResolver } from "./preferences.js";
+import { loadPrefResolver, pushOffEverywhere } from "./preferences.js";
 import { PUSH_DELIVERIES_PER_JOB } from "./push.js";
-import { CORE_NOTIFICATION_CATEGORIES, EMAIL_JOB_TYPE, PUSH_JOB_TYPE, type DeliveryContent, type NotificationCategory, type NotifyInput, type NotifyRecipient, type NotifyResult, type NotifyTemplate } from "./types.js";
+import { EMAIL_JOB_TYPE, PUSH_JOB_TYPE, type DeliveryContent, type NotificationCategory, type NotifyInput, type NotifyRecipient, type NotifyResult, type NotifyTemplate } from "./types.js";
 
 /**
  * Central delivery layer (Wave 9 B6, ADR-006). `notify` writes one `message_deliveries` row per recipient and channel
  * (the proof of delivery) and schedules one `notify.email` job per queued mail; the in-app copy is the delivery row itself
- * (inbox). It must be called AFTER the business transaction committed. Use `notifySafely` where a failure must never
+ * (inbox). It must be called AFTER the business transaction committed, or with that transaction as `executor` when message and business
+ * write may only exist together. Use `notifySafely` where a failure must never
  * surface to the caller.
  */
 
@@ -88,7 +89,7 @@ async function loadOptOut(category: string, targets: Target[], clubId: string | 
   if (userIds.length + memberIds.length === 0) return NEVER;
   const isEnabled = await loadPrefResolver({ userIds, clubMemberIds: memberIds, clubIds: [clubId] });
   const subject = (t: Target) => ({ userId: t.userId, clubMemberId: t.clubMemberId, clubId });
-  if (pushOnlyIfAllOff) return (channel, t) => channel === "push" && CORE_NOTIFICATION_CATEGORIES.every((c) => !isEnabled(subject(t), c, "push"));
+  if (pushOnlyIfAllOff) return (channel, t) => channel === "push" && pushOffEverywhere(isEnabled, subject(t));
   return (channel, t) => !isEnabled(subject(t), category, channel);
 }
 
@@ -118,7 +119,12 @@ function effectiveChannels(input: NotifyInput, template: NotifyTemplate): Commun
 
 type DeliveryInsert = typeof messageDeliveries.$inferInsert;
 
-export async function notify(input: NotifyInput): Promise<NotifyResult> {
+/**
+ * With a transaction as `executor` the deliveries and their jobs are written in it; lookups (audience, preferences, club) still use the
+ * pool, so keep such calls to explicit recipients. Not for `immediate`, which sends before the caller's commit.
+ */
+export async function notify(input: NotifyInput, executor: Pick<typeof db, "transaction"> = db): Promise<NotifyResult> {
+  if (input.immediate && executor !== db) throw new Error("notify with immediate cannot run inside a transaction");
   if ((input.audience === undefined) === (input.recipients === undefined)) throw new Error("notify needs exactly one of audience / recipients");
   if (input.audience !== undefined && input.clubId === null) throw new Error("notify with an audience needs a clubId");
   if (input.announcementId !== undefined && input.clubId === null) throw new Error("notify for an announcement needs a clubId");
@@ -198,7 +204,7 @@ export async function notify(input: NotifyInput): Promise<NotifyResult> {
 
   const immediateIds: string[] = [];
   const pushIds: string[] = [];
-  await db.transaction(async (tx) => {
+  await executor.transaction(async (tx) => {
     for (let i = 0; i < rows.length; i += INSERT_CHUNK) {
       const chunk = rows.slice(i, i + INSERT_CHUNK);
       const inserted = await tx.insert(messageDeliveries).values(chunk).onConflictDoNothing().returning({ id: messageDeliveries.id, channel: messageDeliveries.channel, status: messageDeliveries.status });

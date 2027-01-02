@@ -14,13 +14,9 @@ You are the lead for this repo. Workflow for every task:
    issues back to the respective dev.
 6. After code changes: run `graphify . --update` (not a full rebuild) to
    keep the graph current.
-7. **Update `README.md`.** Any new/changed route, table, or config variable
-   gets reflected in the README's "API reference"/"Data model"/
-   "Configuration" tables in the same change that adds it — the README is
-   the technical overview of this repo and must never drift from the code.
-   This applies to **every work package, in the same commit** — not only at the
-   end of a wave. If the README does not yet describe your change, the work is
-   not done.
+7. **Update `README.md`** in the same change as the code: new or changed routes, tables, scripts,
+   configuration variables and behaviour. This applies to **every** change, in the same step. The README is the
+   technical overview of this repo and must never drift from the code.
 8. **Tick off the Feature List.** Every feature, fix or behaviour change you
    deliver — however small — must be recorded in the vault's
    `20_Products/MyVerein/Roadmaps/Feature List - MyVerein.md` (repo

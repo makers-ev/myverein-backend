@@ -29,6 +29,7 @@ export const JOB_CLUB_SCOPE: Readonly<Record<string, "clubId" | "deliveryIds" | 
   "notify.email": "deliveryId",
   "notify.push": "deliveryIds",
   "notify.push_receipts": "platform", // ticket id and push token id only
+  "admin-notification.push": "platform", // id of a platform notification only
   render_pdf: "jobId",
   "announcement.publish": "announcementId",
   notify_event_changed: "clubId",

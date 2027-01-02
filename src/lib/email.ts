@@ -22,12 +22,15 @@ const smtpTransport = process.env.SMTP_HOST
     })
   : null;
 
-interface EmailAttachment {
+export interface EmailAttachment {
   filename: string;
-  /** Local filesystem path, relative to the process's cwd. */
-  path: string;
-  /** Reference this via `cid:<cid>` in an `<img src>` inside `html` to embed it inline instead of as a download. */
-  cid: string;
+  /** Local filesystem path, relative to the process's cwd. Exactly one of `path` / `content`. */
+  path?: string;
+  /** Generated file (never written to disk). */
+  content?: Buffer;
+  contentType?: string;
+  /** Reference this via `cid:<cid>` in an `<img src>` inside `html` to embed it inline; without it the file is a download. */
+  cid?: string;
 }
 
 /**
@@ -98,7 +101,7 @@ export async function sendEmail({
         html,
         ...(text ? { text } : {}),
         ...extras,
-        attachments: attachments?.map(({ filename, path, cid }) => ({ filename, path, contentId: cid })),
+        attachments: attachments?.map(({ filename, path, content, contentType, cid }) => ({ filename, ...(content ? { content: content.toString("base64") } : { path }), ...(contentType ? { contentType } : {}), ...(cid ? { contentId: cid } : {}) })),
       });
     } catch (err) {
       recordMail("failed");
@@ -108,7 +111,7 @@ export async function sendEmail({
     if (error) {
       recordMail("failed");
       // Name only: the message of a provider error may carry the recipient.
-      if (sensitive) throw new Error("send_failed");
+      if (sensitive) throw Object.assign(new Error("send_failed"), { code: "send_failed" });
       logger.warn({ subject, errName: (error as { name?: string }).name }, "[email] resend rejected the mail");
       return;
     }

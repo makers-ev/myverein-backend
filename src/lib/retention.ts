@@ -3,9 +3,11 @@ import { sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import type { JobContext } from "./jobs/registry.js";
 import { deleteFinishedJobs } from "./jobs/queue.js";
+import { deliveryRetentionDays } from "./delivery-retention.js";
 import { logger } from "./logger.js";
 import { purgeRateLimitEvents } from "./rate-limits.js";
 import { runDocumentRetention } from "./document-retention.js";
+import { purgeAccountExportRequests } from "./privacy/account-export-request.js";
 import { runRetentionRules } from "./retention/sweep.js";
 
 /**
@@ -72,11 +74,7 @@ export async function handleRetentionSweep(_job: JobContext): Promise<void> {
 
 // --- delivery retention ------------------------------------------------------------------------
 
-/** Days after which delivery addresses and mail content snapshots are wiped (default 90, clamped 1-3650). */
-export function deliveryRetentionDays(): number {
-  const n = Number(process.env.DELIVERY_RETENTION_DAYS);
-  return Number.isFinite(n) && n >= 1 && n <= 3650 ? Math.floor(n) : 90;
-}
+export { deliveryRetentionDays };
 
 const BATCH = 1000;
 
@@ -174,6 +172,11 @@ export function registerRetentionTasks(): void {
       const r = await runDocumentRetention(now);
       return { affected: r.marked + r.deleted };
     },
+  });
+  registerRetentionTask({
+    key: "account-export-requests",
+    description: "Delete the record (who, when, reason) of account exports sent by the platform after three years",
+    run: async ({ now }) => ({ affected: await purgeAccountExportRequests(now) }),
   });
   registerRetentionTask({
     key: "rate-limit-events",

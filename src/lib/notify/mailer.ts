@@ -1,4 +1,4 @@
-import { sendEmail } from "../email.js";
+import { mailTransportConfigured, sendEmail } from "../email.js";
 
 /** Transport seam: production uses `sendEmail` (SMTP -> Resend -> dev log), tests inject a recording double. */
 export type MailSender = typeof sendEmail;
@@ -12,6 +12,9 @@ export function setMailSender(next: MailSender | null): void {
 export function getMailSender(): MailSender {
   return sender;
 }
+
+/** Whether a mail can really go out (transport configured, or a test double installed); the dev log fallback does not count. */
+export const canSendMail = (): boolean => sender !== sendEmail || mailTransportConfigured();
 
 /** Mails per second and process (`MAIL_SEND_RATE`, default 5, `0` = unthrottled). */
 export function mailSendRate(): number {

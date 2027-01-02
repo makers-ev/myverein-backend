@@ -1,17 +1,19 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, or } from "drizzle-orm";
 
 import { sentWhileSuspended, suspendedClubIds } from "../club-platform.js";
 import { meetingInvitations } from "../../db/schema/assembly.js";
 import { organization } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
 import { messageDeliveries, pushTokens } from "../../db/schema/communication.js";
+import { notification } from "../../db/schema/notifications.js";
 import { enqueue } from "../jobs/queue.js";
 import type { JobContext } from "../jobs/registry.js";
 import { logger } from "../logger.js";
-import { optedOutDeliveryIds, withdrawnAnnouncementIds } from "./guards.js";
+import { optedOutDeliveryIds, unbannedUserIds, withdrawnAnnouncementIds } from "./guards.js";
 import { incCounter } from "../metrics.js";
 import type { MailLanguage } from "./i18n.js";
-import { PUSH_RECEIPTS_JOB_TYPE, type DeliveryContent } from "./types.js";
+import { platformPushText } from "./platform-text.js";
+import { PLATFORM_NOTIFICATION_EVENT_KEY, PUSH_RECEIPTS_JOB_TYPE, type DeliveryContent } from "./types.js";
 
 /**
  * Push channel (Wave 9 B8, ADR-006) via the Expo push API with plain `fetch` (no SDK dependency).
@@ -19,6 +21,8 @@ import { PUSH_RECEIPTS_JOB_TYPE, type DeliveryContent } from "./types.js";
  * One `message_deliveries` row (channel `push`) exists per recipient; the handler sends it to every active device token of
  * that user. The push payload deliberately carries NO personal data and no message text: a generic title/body plus
  * deep-link ids (`type`, `announcementId`/`eventId`/`meetingId`); the app loads the content from the inbox after opening.
+ * Only exception: a platform notification (`POST /admin/notifications`) shows the text the platform admin wrote, in the language of
+ * the device (`platform-text.ts`); it is read from the notification at send time and never copied into the delivery.
  * Sending happens in chunks of at most `EXPO_PUSH_CHUNK_SIZE` (100, the Expo limit per request). Tickets are processed by
  * the follow-up job `notify.push_receipts`, which disables tokens Expo reports as `DeviceNotRegistered`.
  */
@@ -48,13 +52,33 @@ export function receiptDelayMs(): number {
   return (Number.isFinite(n) && n >= 0 && n <= 24 * 60 ? n : 15) * 60_000;
 }
 
+/** Failures that happen before a byte of the request is sent: no connection, no name resolution. */
+const NOT_SENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+
+/** Expo refused the request (4xx), so no message of it was accepted. */
+class PushRejectedError extends Error {}
+
+/**
+ * Whether a failed request certainly delivered nothing. Everything else (timeout, dropped connection, 5xx, unreadable or incomplete
+ * answer) is open: Expo may have accepted the messages.
+ */
+function certainlyNotSent(err: unknown): boolean {
+  if (err instanceof PushRejectedError) return true;
+  const code = (err as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+  return typeof code === "string" && NOT_SENT_CODES.has(code);
+}
+
 async function expoPost(path: string, body: unknown): Promise<unknown> {
   const headers: Record<string, string> = { accept: "application/json", "content-type": "application/json" };
   if (process.env.EXPO_ACCESS_TOKEN) headers.authorization = `Bearer ${process.env.EXPO_ACCESS_TOKEN}`;
   const doFetch = pushFetch ?? ((endpoint, init) => fetch(endpoint, init));
   const res = await doFetch(`${expoBaseUrl()}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
   // Status only: the response body may echo tokens and must never end up in jobs.last_error.
-  if (!res.ok) throw new Error(`expo push api responded ${res.status}`);
+  if (!res.ok) {
+    const message = `expo push api responded ${res.status}`;
+    // 408 is a timeout on the other side, not a refusal.
+    throw res.status >= 400 && res.status < 500 && res.status !== 408 ? new PushRejectedError(message) : new Error(message);
+  }
   return res.json();
 }
 
@@ -83,7 +107,11 @@ export function pushDataFor(eventKey: string | null, refId: string | null, annou
   const data: Record<string, string | boolean> = { type: "message", urgent };
   // Decisions about a person's own request: the app opens the inbox (type `message`); the person may no longer have access to the club, so no club id.
   if (clubId && !key.startsWith("application.") && !key.startsWith("exit.")) data.clubId = clubId;
-  if (announcementId || key === "announcement") {
+  if (key === PLATFORM_NOTIFICATION_EVENT_KEY) {
+    // `message` opens the inbox in every app version; `source` + `notificationId` let newer ones open the platform notification itself.
+    data.source = "platform";
+    if (refId) data.notificationId = refId;
+  } else if (announcementId || key === "announcement") {
     data.type = "announcement";
     if (announcementId) data.announcementId = announcementId;
   } else if (key.startsWith("ballot.")) {
@@ -183,7 +211,22 @@ export function genericPushText(eventKey: string | null, template: DeliveryConte
 
 interface PendingDelivery {
   id: string;
+  /** Platform notification: never sent again once it is unclear whether the device got it. */
+  platform: boolean;
   messages: Array<{ tokenId: string; message: ExpoMessage }>;
+}
+
+const OPEN = inArray(messageDeliveries.status, ["queued", "sending"]);
+
+/** Rows this attempt may send: still queued, or claimed by an earlier attempt that never settled them. */
+const claimable = (job: JobContext) => or(eq(messageDeliveries.status, "queued"), and(eq(messageDeliveries.status, "sending"), lt(messageDeliveries.attempts, job.attempt)));
+
+/** Texts of the given platform notifications; one that was deleted in the meantime is missing (its push is skipped). */
+async function loadPlatformTexts(ids: Array<string | null>): Promise<Map<string, Record<string, { title: string; body: string }>>> {
+  const wanted = [...new Set(ids.filter((v): v is string => v !== null))];
+  if (wanted.length === 0) return new Map();
+  const rows = await db.select({ id: notification.id, translations: notification.translations }).from(notification).where(inArray(notification.id, wanted));
+  return new Map(rows.flatMap((r) => (r.translations ? [[r.id, r.translations] as const] : [])));
 }
 
 /** Marks a token as unusable (Expo said `DeviceNotRegistered`); it is never sent to again until the app re-registers it. */
@@ -193,33 +236,49 @@ async function disableTokens(tokenIds: string[]): Promise<void> {
 }
 
 /**
- * Job handler `notify.push`: sends the queued push deliveries named in the payload (`deliveryIds`). Idempotent (only `queued`
- * rows are touched). A transport failure throws (queue retry with backoff); on the last attempt the remaining deliveries
- * become `failed`. Per-token errors from Expo mark the delivery `failed` only when no device accepted the message.
+ * Job handler `notify.push`: sends the queued push deliveries named in the payload (`deliveryIds`). Idempotent: every row is claimed
+ * `queued` -> `sending` right before its request, so a second runner never sends it again. A `sending` row left behind by an earlier
+ * attempt (the process died around the request) is sent again by a later attempt, except a platform notification: nobody knows whether
+ * the device got it, the in-app copy exists anyway, so it ends `failed` (`push_unconfirmed`) instead of arriving twice. The same goes
+ * for a platform notification whose request failed without a clear refusal (`certainlyNotSent`).
+ * Any other transport failure throws (queue retry with backoff); on the last attempt the remaining deliveries become `failed`. Per-token errors from Expo mark the delivery `failed` only when no device accepted the message.
  */
 export async function handlePushDelivery(job: JobContext): Promise<void> {
   const ids = Array.isArray(job.payload.deliveryIds) ? job.payload.deliveryIds.filter((v): v is string => typeof v === "string").slice(0, PUSH_DELIVERIES_PER_JOB) : [];
   if (ids.length === 0) return;
-  let rows = await db.select().from(messageDeliveries).where(and(inArray(messageDeliveries.id, ids), eq(messageDeliveries.channel, "push"), eq(messageDeliveries.status, "queued")));
+  let rows = await db.select().from(messageDeliveries).where(and(inArray(messageDeliveries.id, ids), eq(messageDeliveries.channel, "push"), claimable(job)));
   if (rows.length === 0) return;
 
-  // Send-time re-checks: withdrawn/cancelled announcement, or an opt-out since the delivery was queued.
+  const unconfirmed = rows.filter((r) => r.status === "sending" && r.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY).map((r) => r.id);
+  if (unconfirmed.length) {
+    await db.update(messageDeliveries).set({ status: "failed", errorCode: "push_unconfirmed" }).where(and(inArray(messageDeliveries.id, unconfirmed), claimable(job)));
+    rows = rows.filter((r) => !unconfirmed.includes(r.id));
+  }
+
+  // Send-time re-checks: withdrawn/cancelled announcement, an opt-out or (platform notifications) a ban since the delivery was queued.
   const withdrawn = await withdrawnAnnouncementIds(rows.map((r) => r.announcementId));
+  const platformTexts = await loadPlatformTexts(rows.filter((r) => r.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY).map((r) => r.refId));
   const optedOut = await optedOutDeliveryIds(rows);
-  const skipWithdrawn = rows.filter((r) => r.announcementId !== null && withdrawn.has(r.announcementId)).map((r) => r.id);
+  const skipWithdrawn = rows
+    .filter((r) => (r.announcementId !== null && withdrawn.has(r.announcementId)) || (r.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY && !platformTexts.has(r.refId ?? "")))
+    .map((r) => r.id);
   const skipOptout = rows.filter((r) => !skipWithdrawn.includes(r.id) && optedOut.has(r.id)).map((r) => r.id);
-  if (skipWithdrawn.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "withdrawn" }).where(and(inArray(messageDeliveries.id, skipWithdrawn), eq(messageDeliveries.status, "queued")));
-  if (skipOptout.length) await db.update(messageDeliveries).set({ status: "skipped_optout" }).where(and(inArray(messageDeliveries.id, skipOptout), eq(messageDeliveries.status, "queued")));
+  if (skipWithdrawn.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "withdrawn" }).where(and(inArray(messageDeliveries.id, skipWithdrawn), OPEN));
+  if (skipOptout.length) await db.update(messageDeliveries).set({ status: "skipped_optout" }).where(and(inArray(messageDeliveries.id, skipOptout), OPEN));
   // Wave 15 B7: pushes still queued when the club was suspended are not sent.
   const suspended = await suspendedClubIds([...new Set(rows.map((r) => r.clubId).filter((v): v is string => !!v))]);
   const skipSuspended = rows.filter((r) => r.clubId !== null && suspended.has(r.clubId) && !sentWhileSuspended(r.eventKey) && !skipWithdrawn.includes(r.id) && !skipOptout.includes(r.id)).map((r) => r.id);
-  if (skipSuspended.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "club_suspended" }).where(and(inArray(messageDeliveries.id, skipSuspended), eq(messageDeliveries.status, "queued")));
-  const skipped = new Set([...skipWithdrawn, ...skipOptout, ...skipSuspended]);
+  if (skipSuspended.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "club_suspended" }).where(and(inArray(messageDeliveries.id, skipSuspended), OPEN));
+  const platformRows = rows.filter((r) => r.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY && !skipWithdrawn.includes(r.id) && !skipOptout.includes(r.id));
+  const unbanned = await unbannedUserIds(platformRows.map((r) => r.userId));
+  const skipBanned = platformRows.filter((r) => !unbanned.has(r.userId ?? "")).map((r) => r.id);
+  if (skipBanned.length) await db.update(messageDeliveries).set({ status: "skipped", errorCode: "account_banned" }).where(and(inArray(messageDeliveries.id, skipBanned), OPEN));
+  const skipped = new Set([...skipWithdrawn, ...skipOptout, ...skipSuspended, ...skipBanned]);
   rows = rows.filter((r) => !skipped.has(r.id));
   if (rows.length === 0) return;
 
   const userIds = [...new Set(rows.map((r) => r.userId).filter((v): v is string => v !== null))];
-  const tokens = userIds.length ? await db.select({ id: pushTokens.id, userId: pushTokens.userId, token: pushTokens.token }).from(pushTokens).where(and(inArray(pushTokens.userId, userIds), isNull(pushTokens.disabledAt))) : [];
+  const tokens = userIds.length ? await db.select({ id: pushTokens.id, userId: pushTokens.userId, token: pushTokens.token, language: pushTokens.language }).from(pushTokens).where(and(inArray(pushTokens.userId, userIds), isNull(pushTokens.disabledAt))) : [];
   const clubIds = [...new Set(rows.map((r) => r.clubId).filter((v): v is string => v !== null))];
   const clubs = clubIds.length ? await db.select({ id: organization.id, name: organization.name }).from(organization).where(inArray(organization.id, clubIds)) : [];
   const clubName = new Map(clubs.map((c) => [c.id, c.name]));
@@ -241,14 +300,17 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
     }
     const urgent = content.urgent === true;
     const template = content.template ?? "announcement";
+    const platform = row.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY ? platformTexts.get(row.refId ?? "") : undefined;
     pending.push({
       id: row.id,
+      platform: row.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY,
       messages: own.map((t) => ({
         tokenId: t.id,
         message: {
           to: t.token,
-          title: (row.clubId ? clubName.get(row.clubId) : null) ?? "MyVerein",
-          body: genericPushText(row.eventKey, template, content.lang ?? "de"),
+          ...(platform
+            ? platformPushText(platform, t.language)
+            : { title: (row.clubId ? clubName.get(row.clubId) : null) ?? "MyVerein", body: genericPushText(row.eventKey, template, content.lang ?? "de") }),
           data: pushDataFor(row.eventKey, row.refId, row.announcementId, row.clubId, urgent, row.eventKey === "meeting.invitation" && row.refId ? (invitationMeeting.get(row.refId.split("#")[0]!) ?? null) : null, content.eventId ?? null),
           priority: urgent ? "high" : "default",
           channelId: urgent ? "urgent" : "default",
@@ -259,7 +321,7 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
     });
   }
   if (noToken.length) {
-    await db.update(messageDeliveries).set({ status: "skipped_no_address", errorCode: "no_push_token" }).where(and(inArray(messageDeliveries.id, noToken), eq(messageDeliveries.status, "queued")));
+    await db.update(messageDeliveries).set({ status: "skipped_no_address", errorCode: "no_push_token" }).where(and(inArray(messageDeliveries.id, noToken), OPEN));
   }
 
   // Chunks never split a delivery, so every delivery is settled by exactly one request.
@@ -278,7 +340,15 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
   if (current.length) chunks.push(current);
 
   const final = job.attempt >= job.maxAttempts;
-  for (const chunk of chunks) {
+  for (const planned of chunks) {
+    const claimed = await db
+      .update(messageDeliveries)
+      .set({ status: "sending", attempts: job.attempt })
+      .where(and(inArray(messageDeliveries.id, planned.map((d) => d.id)), claimable(job)))
+      .returning({ id: messageDeliveries.id });
+    const claimedIds = new Set(claimed.map((r) => r.id));
+    const chunk = planned.filter((d) => claimedIds.has(d.id));
+    if (chunk.length === 0) continue;
     const flat = chunk.flatMap((d) => d.messages.map((m) => ({ deliveryId: d.id, tokenId: m.tokenId, message: m.message })));
     let tickets: ExpoTicket[];
     try {
@@ -288,12 +358,20 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
     } catch (err) {
       const message = err instanceof Error ? err.message : "push_failed";
       logger.error({ deliveries: chunk.length, attempt: job.attempt, final, errMessage: message.slice(0, 120) }, "[notify] push request failed");
+      const unclear = certainlyNotSent(err) ? [] : chunk.filter((d) => d.platform).map((d) => d.id);
+      if (unclear.length) {
+        for (let n = 0; n < unclear.length; n++) incCounter("app_push_total", { result: "failed" });
+        await db.update(messageDeliveries).set({ status: "failed", errorCode: "push_unconfirmed" }).where(and(inArray(messageDeliveries.id, unclear), eq(messageDeliveries.status, "sending")));
+      }
+      const retry = chunk.filter((d) => !unclear.includes(d.id)).map((d) => d.id);
+      const open = [...retry, ...chunks.slice(chunks.indexOf(planned) + 1).flat().map((d) => d.id)];
+      if (open.length === 0) return;
       if (final) {
-        const open = chunks.slice(chunks.indexOf(chunk)).flat().map((d) => d.id);
         for (let n = 0; n < open.length; n++) incCounter("app_push_total", { result: "failed" });
-        await db.update(messageDeliveries).set({ status: "failed", errorCode: "push_failed", attempts: job.attempt }).where(and(inArray(messageDeliveries.id, open), eq(messageDeliveries.status, "queued")));
+        await db.update(messageDeliveries).set({ status: "failed", errorCode: "push_failed", attempts: job.attempt }).where(and(inArray(messageDeliveries.id, open), OPEN));
         return;
       }
+      if (retry.length) await db.update(messageDeliveries).set({ status: "queued" }).where(and(inArray(messageDeliveries.id, retry), eq(messageDeliveries.status, "sending")));
       // Deliberately no `cause`: keeps provider response details out of jobs.last_error.
       // eslint-disable-next-line preserve-caught-error
       throw new Error("push delivery failed");
@@ -322,7 +400,7 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
       await db
         .update(messageDeliveries)
         .set(o.ok > 0 ? { status: "sent", sentAt: now, attempts: job.attempt, errorCode: null } : { status: "failed", attempts: job.attempt, errorCode: o.error ?? "push_error" })
-        .where(and(eq(messageDeliveries.id, deliveryId), eq(messageDeliveries.status, "queued")));
+        .where(and(eq(messageDeliveries.id, deliveryId), eq(messageDeliveries.status, "sending")));
     }
     for (let i = 0; i < receiptItems.length; i += EXPO_RECEIPT_CHUNK_SIZE) {
       const items = receiptItems.slice(i, i + EXPO_RECEIPT_CHUNK_SIZE);

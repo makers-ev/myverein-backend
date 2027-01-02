@@ -21,6 +21,7 @@ import { adminNotificationTemplateRoutes } from "./routes/admin-notification-tem
 import { adminClubDeletionRoutes } from "./routes/admin-club-deletions.js";
 import { adminClubRoutes } from "./routes/admin-clubs.js";
 import { adminUserRoutes } from "./routes/admin-users.js";
+import { accountExportRoutes, adminDataExportRoutes } from "./routes/account-export.js";
 import { adminJobRoutes } from "./routes/admin-jobs.js";
 import { adminDpaAcceptanceRoutes, adminDpaVersionRoutes } from "./routes/admin-dpa.js";
 import { dpaRoutes } from "./routes/dpa.js";
@@ -146,6 +147,8 @@ app.route("/admin", adminStorageRoutes);
 app.route("/admin/club-deletions", adminClubDeletionRoutes);
 app.route("/admin", adminClubRoutes);
 app.route("/admin", adminUserRoutes);
+app.route("/admin/data-export", adminDataExportRoutes);
+app.route("/me", accountExportRoutes);
 app.route("/notifications", notificationRoutes);
 app.route("/admin/jobs", adminJobRoutes);
 app.route("/admin/retention-runs", adminRetentionRoutes);

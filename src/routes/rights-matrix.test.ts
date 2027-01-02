@@ -27,6 +27,7 @@ import { publicBetaRequestRoutes } from "./public-beta-requests.js";
 import { adminClubDeletionRoutes } from "./admin-club-deletions.js";
 import { adminClubRegistrationRoutes } from "./admin-club-registrations.js";
 import { adminClubRoutes } from "./admin-clubs.js";
+import { accountExportRoutes, adminDataExportRoutes } from "./account-export.js";
 import { adminUserRoutes } from "./admin-users.js";
 import { clubStatsRoutes } from "./club-stats.js";
 import { clubOverviewRoutes } from "./club-overview.js";
@@ -141,6 +142,8 @@ const MOUNTS: Array<[string, string, Hono<any>]> = [
   ["/admin/dpa-acceptances", "adminDpaAcceptanceRoutes", adminDpaAcceptanceRoutes],
   ["/dpa", "dpaRoutes", dpaRoutes],
   ["/admin", "adminUserRoutes", adminUserRoutes],
+  ["/admin/data-export", "adminDataExportRoutes", adminDataExportRoutes],
+  ["/me", "accountExportRoutes", accountExportRoutes],
   ["/club-privacy-notices", "clubPrivacyNoticeRoutes", clubPrivacyNoticeRoutes],
   ["/clubs", "clubNoticeBySlugRoutes", clubNoticeBySlugRoutes],
   ["/clubs", "clubOverviewRoutes", clubOverviewRoutes],
@@ -317,6 +320,7 @@ const SUSPENSION_EXEMPT: Record<string, string> = {
   "/notification-preferences": "account-level preferences",
   "/unsubscribe": "signed unsubscribe link of a mail (account-level)",
   "/push-tokens": "account-level device registration",
+  "/me": "export of the caller's own account data (account level, no club content)",
   "/notifications": "platform notifications of the account",
   "/clubs/:slug/privacy-notice": "public privacy notice by slug (legal information stays readable)",
   "/club-registrations": "the caller's own founding applications (platform level)",
@@ -381,6 +385,8 @@ const GUEST_DENIED_READS: Array<[string, string]> = [
 /** Routes whose body validation runs before the permission check need a valid sample body. Default `{}`. */
 const SOME_ID = "00000000-0000-4000-8000-000000000001";
 const SAMPLE_BODIES: Record<string, unknown> = {
+  "POST /admin/notifications": { translations: { de: { title: "T", body: "B" }, en: { title: "T", body: "B" } }, deletable: true },
+  "POST /admin/data-export/:userId": { reason: "Anfrage per Telefon" },
   "POST /clubs/:clubId/links": { title: "Cloud", url: "https://example.org/cloud" },
   "PUT /clubs/:clubId/links/order": { ids: ["00000000-0000-4000-8000-000000000001"] },
   "PUT /documents/:id/legal-hold": { active: true },

@@ -62,6 +62,8 @@ describe("privacy contributor registry", () => {
       notification_state: "read state of the user's inbox",
       notification_preferences: "settings of the user",
       push_tokens: "devices of the user",
+      account_export_requests: "exports of the account data mailed to the user; no club data",
+      account_email_changes: "time of the last address change of the account",
       club_applications: "applications of the applicant; an open one blocks the deletion (application_pending)",
       club_registrations: "club registration requests of the applicant, no member data",
     };

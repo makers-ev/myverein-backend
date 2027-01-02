@@ -9,7 +9,7 @@ export const NOTIFY_TEMPLATES = ["announcement", "urgent", "reminder", "decision
 export type NotifyTemplate = (typeof NOTIFY_TEMPLATES)[number];
 
 /** Preference categories of `notification_preferences.category` (B9 exposes them). `decisions` is mandatory-only, never stored as a preference. */
-export const NOTIFICATION_CATEGORIES = ["announcements", "events", "reminders", "board"] as const;
+export const NOTIFICATION_CATEGORIES = ["announcements", "events", "reminders", "board", "platform"] as const;
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
 /**
  * `board` = digests for the people who run the club (age-transition summary, exit effective); GET /notification-preferences only
@@ -17,6 +17,11 @@ export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
  * switching off personal reminders does not silence what the board has to act on.
  */
 export const BOARD_CATEGORY: NotificationCategory = "board";
+/**
+ * `platform` = announcements of the platform operator (POST /admin/notifications). Push is its only switchable channel (they are
+ * never mailed) and it has no club, so it exists as a global setting only.
+ */
+export const PLATFORM_CATEGORY: NotificationCategory = "platform";
 /** The categories every member sees; "push off everywhere" (mandatory push) is judged on these. */
 export const CORE_NOTIFICATION_CATEGORIES: readonly NotificationCategory[] = ["announcements", "events", "reminders"];
 
@@ -106,6 +111,12 @@ export interface DeliveryContent {
   eventId?: string;
 }
 
+/** `message_deliveries.event_key` of a platform notification sent as push; `ref_id` = `notification.id`. */
+export const PLATFORM_NOTIFICATION_EVENT_KEY = "platform.notification";
+/** `message_deliveries.event_key` of the mail that carries the account export; `ref_id` = `account_export_requests.id`. */
+export const ACCOUNT_EXPORT_EVENT_KEY = "account.data_export";
+
+export const ADMIN_NOTIFICATION_PUSH_JOB_TYPE = "admin-notification.push";
 export const EMAIL_JOB_TYPE = "notify.email";
 export const PUSH_JOB_TYPE = "notify.push";
 export const PUSH_RECEIPTS_JOB_TYPE = "notify.push_receipts";

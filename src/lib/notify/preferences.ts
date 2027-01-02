@@ -2,6 +2,7 @@ import { and, inArray, isNull, or } from "drizzle-orm";
 
 import { db } from "../../db/client.js";
 import { notificationPreferences } from "../../db/schema/communication.js";
+import { CORE_NOTIFICATION_CATEGORIES } from "./types.js";
 
 /**
  * Preference resolution (G12). A preference row is (person, category, channel, enabled) with an optional `club_id`:
@@ -18,6 +19,11 @@ export interface PrefSubject {
 }
 
 export type PrefResolver = (subject: PrefSubject, category: string, channel: string) => boolean;
+
+/** "No push at all": push is switched off in every core category. Honoured for mandatory messages and for platform notifications too. */
+export function pushOffEverywhere(isEnabled: PrefResolver, subject: PrefSubject): boolean {
+  return CORE_NOTIFICATION_CATEGORIES.every((category) => !isEnabled(subject, category, "push"));
+}
 
 const CHUNK = 500;
 

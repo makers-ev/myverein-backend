@@ -1,15 +1,20 @@
 import { randomUUID } from "node:crypto";
 
-import { eq, inArray, like } from "drizzle-orm";
+import { eq, inArray, like, sql } from "drizzle-orm";
 import { Hono } from "hono";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { auth } from "../auth/auth.js";
 import { user } from "../auth/auth-schema.js";
 import { closeDatabase, db } from "../db/client.js";
 import { auditLog } from "../db/schema/audit-log.js";
+import { messageDeliveries, pushTokens } from "../db/schema/communication.js";
 import { jobs } from "../db/schema/jobs.js";
+import { notification } from "../db/schema/notifications.js";
 import { toAppError } from "../lib/errors.js";
+import { JobRegistry } from "../lib/jobs/registry.js";
+import { JobWorker } from "../lib/jobs/worker.js";
+import { EMAIL_JOB_TYPE, PLATFORM_NOTIFICATION_EVENT_KEY, PUSH_JOB_TYPE, PUSH_RECEIPTS_JOB_TYPE, registerNotifyJobs, setMailSender, setPushFetch } from "../lib/notify/index.js";
 import { adminJobRoutes, scrubJobError } from "./admin-jobs.js";
 
 /** Wave 9 A1: queue overview and re-scheduling of dead jobs (platform admin only). */
@@ -120,6 +125,66 @@ describe("admin jobs (A1)", () => {
     expect((await call(admin, `/${doneId}/retry`, "POST")).status).toBe(409);
     expect((await call(admin, `/${randomUUID()}/retry`, "POST")).status).toBe(404);
     expect((await call(admin, "/not-a-uuid/retry", "POST")).status).toBe(404);
+  });
+
+  describe("retry of a job whose process died during the last attempt", () => {
+    let requests = 0;
+    const token = `ExponentPushToken[retry${suffix}xxxxxx]`;
+    const content = { title: "T", body: "B", template: "notice", category: "announcements", class: "mandatory", urgent: false };
+    afterEach(() => {
+      setPushFetch(null);
+      setMailSender(null);
+    });
+
+    /** Job on its last attempt with an expired lease, its delivery still `sending`; then lease expiry, admin retry (before the reaper ran) and the run of the restarted job. */
+    async function retryAfterCrash(delivery: typeof messageDeliveries.$inferInsert) {
+      requests = 0;
+      process.env.MAIL_SEND_RATE = "0";
+      setMailSender(async () => {
+        requests += 1;
+      });
+      setPushFetch(async (_url, init) => {
+        requests += 1;
+        return { ok: true, status: 200, json: async () => ({ data: (JSON.parse(init.body) as unknown[]).map(() => ({ status: "ok", id: randomUUID() })) }) };
+      });
+      const [row] = await db.insert(messageDeliveries).values({ userId: admin.userId, content, status: "sending", attempts: 3, ...delivery }).returning();
+      const [job] = await db
+        .insert(jobs)
+        .values({ type: delivery.channel === "email" ? EMAIL_JOB_TYPE : PUSH_JOB_TYPE, payload: delivery.channel === "email" ? { deliveryId: row!.id } : { deliveryIds: [row!.id] }, status: "running", attempts: 3, maxAttempts: 3, lockedBy: "dead-process", lockedUntil: new Date(Date.now() - 1000) })
+        .returning();
+      const registry = new JobRegistry();
+      registerNotifyJobs(registry);
+      // Only this job: no recurring reaper, no jobs of parallel test files.
+      registry.recurringSpecs = () => [];
+      const worker = new JobWorker({ registry, only: eq(jobs.id, job!.id) });
+      await worker.drain();
+      expect((await db.select().from(jobs).where(eq(jobs.id, job!.id)))[0]!.status).toBe("dead");
+      expect((await call(admin, `/${job!.id}/retry`, "POST")).status).toBe(200);
+      await worker.drain();
+      expect((await db.select().from(jobs).where(eq(jobs.id, job!.id)))[0]!.status).toBe("done");
+      const [after] = await db.select().from(messageDeliveries).where(eq(messageDeliveries.id, row!.id));
+      await db.delete(jobs).where(eq(jobs.id, job!.id));
+      await db.delete(messageDeliveries).where(eq(messageDeliveries.id, row!.id));
+      return after!;
+    }
+
+    it("sends the mail", async () => {
+      expect(await retryAfterCrash({ channel: "email", eventKey: `t-retry-${suffix}`, address: `retry-${suffix}@example.test` })).toMatchObject({ status: "sent", attempts: 1 });
+      expect(requests).toBe(1);
+    });
+
+    it("sends a club push, but leaves a platform push unconfirmed", async () => {
+      const [device] = await db.insert(pushTokens).values({ userId: admin.userId, token, platform: "ios" }).returning();
+      expect(await retryAfterCrash({ channel: "push", eventKey: `t-retry-${suffix}` })).toMatchObject({ status: "sent", attempts: 1 });
+      expect(requests).toBe(1);
+
+      const [n] = await db.insert(notification).values({ kind: "admin", targetUserId: admin.userId, translations: { de: { title: "T", body: "B" } } }).returning();
+      expect(await retryAfterCrash({ channel: "push", eventKey: PLATFORM_NOTIFICATION_EVENT_KEY, refId: n!.id })).toMatchObject({ status: "failed", errorCode: "push_unconfirmed" });
+      expect(requests).toBe(0);
+      await db.delete(notification).where(eq(notification.id, n!.id));
+      await db.delete(jobs).where(sql`${jobs.type} = ${PUSH_RECEIPTS_JOB_TYPE} and ${jobs.payload}::text like ${`%${device!.id}%`}`);
+      await db.delete(pushTokens).where(eq(pushTokens.id, device!.id));
+    });
   });
 
   it("scrubs addresses, tokens and long text from errors", () => {
