@@ -19,7 +19,7 @@ import { logger } from "../lib/logger.js";
 import { incCounter } from "../lib/metrics.js";
 import { countFailedLogin } from "./auth-metrics.js";
 import { notification, notificationTemplate } from "../db/schema/notifications.js";
-import { changesAfterUserUpdate, rememberBeforeUserUpdate, type HookContext } from "../lib/account-change-tracker.js";
+import { adminSetsNewEmail, changesAfterUserUpdate, rememberBeforeUserUpdate, type HookContext } from "../lib/account-change-tracker.js";
 import { notifyAccountChange } from "../lib/account-notify.js";
 import { sendEmail } from "../lib/email.js";
 import { pickMailLanguage, type MailLanguage } from "../lib/notify/i18n.js";
@@ -355,6 +355,8 @@ export const auth = betterAuth({
       update: {
         before: async (data, context) => {
           await rememberBeforeUserUpdate(data, context as HookContext);
+          // Also overrides an `emailVerified: true` sent along with the new address.
+          if (adminSetsNewEmail(data, context as HookContext)) return { data: { emailVerified: false } };
         },
         after: async (updated, context) => {
           const change = changesAfterUserUpdate(updated, context as HookContext);

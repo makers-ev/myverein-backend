@@ -190,6 +190,27 @@ describe("every write path to email / twoFactorEnabled", () => {
     expect(await notices(a.id, "email_changed")).toHaveLength(0);
   });
 
+  it("an address set by an admin is unverified until its owner confirms it", async () => {
+    const admin = await account("p-admin-verify", { role: "admin" });
+    const a = await account("p-verify");
+    const verified = async () => (await db.select({ v: user.emailVerified }).from(user).where(eq(user.id, a.id)))[0]!.v;
+    const update = (data: Record<string, unknown>) => auth.api.adminUpdateUser({ body: { userId: a.id, data }, headers: admin.headers() });
+    // neither another field nor the same address in another casing resets it
+    await update({ name: "Renamed" });
+    await update({ email: a.email.toUpperCase() });
+    expect(await verified()).toBe(true);
+
+    const next = `acn-p-verify-new-${sfx}@example.test`;
+    await update({ email: next });
+    expect(await verified()).toBe(false);
+    await auth.api.verifyEmail({ query: { token: await verifyToken(next) } });
+    expect(await verified()).toBe(true);
+
+    // the flag cannot be sent along with a new address
+    await update({ email: `acn-p-verify-3-${sfx}@example.test`, emailVerified: true });
+    expect(await verified()).toBe(false);
+  });
+
   it("two concurrent admin updates of different users announce each to its own account", async () => {
     const admin = await account("p-admin-conc", { role: "admin" });
     const x = await account("p-conc-x");
@@ -238,6 +259,8 @@ describe("every write path to email / twoFactorEnabled", () => {
     rows = await notices(confirmed.id, "email_changed");
     expect(rows).toHaveLength(1);
     expect(rows[0]!.address).toBe(confirmed.email);
+    // the owner's own change proves the new address
+    for (const [id, email] of [[legacy.id, legacyNew], [confirmed.id, confirmedNew]] as const) expect((await db.select().from(user).where(eq(user.id, id)))[0]).toMatchObject({ email, emailVerified: id === confirmed.id });
   });
 
   it("verify-email without a change (plain verification) sends nothing", async () => {
