@@ -38,7 +38,8 @@ let plainCookie: string;
 const ids: Record<string, string> = {};
 const notificationIds: string[] = [];
 let sent: Message[] = [];
-let failNext = 0;
+/** Failure of the next request: an HTTP status, or an error thrown by fetch AFTER Expo got the messages unless `cause` says otherwise. */
+let failNext: number | Error | "no tickets" | null = null;
 /** Broadcasts reach every account of the shared test database: only the devices of this file count. */
 const mine = () => sent.filter((m) => m.to.includes(sfx));
 
@@ -96,12 +97,13 @@ beforeAll(async () => {
 
 beforeEach(() => {
   sent = [];
-  failNext = 0;
+  failNext = null;
   setPushFetch(async (_url, init) => {
-    if (failNext > 0) {
-      failNext -= 1;
-      return { ok: false, status: 503, json: async () => ({}) };
-    }
+    const failure = failNext;
+    failNext = null;
+    if (typeof failure === "number") return { ok: false, status: failure, json: async () => ({}) };
+    if (failure instanceof Error) throw failure;
+    if (failure === "no tickets") return { ok: true, status: 200, json: async () => ({ data: [] }) };
     const messages = JSON.parse(init.body) as Message[];
     sent.push(...messages);
     return { ok: true, status: 200, json: async () => ({ data: messages.map(() => ({ status: "ok", id: randomUUID() })) }) };
@@ -186,16 +188,37 @@ describe("POST /admin/notifications with push", () => {
     expect(mine().map((m) => m.to).sort()).toEqual([tokenOf("two1"), tokenOf("two2")].sort());
   });
 
-  it("retries after a rejected request and then sends once", async () => {
+  it.each([
+    ["429", 429],
+    ["400", 400],
+    ["no connection", new TypeError("fetch failed", { cause: Object.assign(new Error("connect"), { code: "ECONNREFUSED" }) })],
+  ])("retries after a request that certainly sent nothing (%s) and then sends once", async (_name, failure) => {
     const n = await create({ targetUserId: ids.two });
     await fanOut(n.id);
-    failNext = 1;
+    failNext = failure;
     await expect(send(n.id)).rejects.toThrow("push delivery failed");
     expect((await deliveriesOf(n.id))[0]!.status).toBe("queued");
     await send(n.id, 2);
     await send(n.id, 3);
     expect(mine()).toHaveLength(2);
     expect((await deliveriesOf(n.id))[0]!.status).toBe("sent");
+  });
+
+  it.each([
+    ["timeout", new DOMException("The operation was aborted due to timeout", "TimeoutError")],
+    ["dropped connection", new TypeError("fetch failed", { cause: Object.assign(new Error("read"), { code: "ECONNRESET" }) })],
+    ["503", 503],
+    ["408", 408],
+    ["missing tickets", "no tickets" as const],
+  ])("does not repeat a push when it is unclear whether Expo took it (%s)", async (_name, failure) => {
+    const n = await create({ targetUserId: ids.two });
+    await fanOut(n.id);
+    failNext = failure;
+    await send(n.id);
+    expect((await deliveriesOf(n.id))[0]).toMatchObject({ status: "failed", errorCode: "push_unconfirmed" });
+    await send(n.id, 2);
+    await fanOut(n.id, 2);
+    expect(mine()).toHaveLength(0);
   });
 
   it("does not repeat a push whose sender died around the request, and two parallel runs send once", async () => {

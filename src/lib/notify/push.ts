@@ -52,13 +52,33 @@ export function receiptDelayMs(): number {
   return (Number.isFinite(n) && n >= 0 && n <= 24 * 60 ? n : 15) * 60_000;
 }
 
+/** Failures that happen before a byte of the request is sent: no connection, no name resolution. */
+const NOT_SENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+
+/** Expo refused the request (4xx), so no message of it was accepted. */
+class PushRejectedError extends Error {}
+
+/**
+ * Whether a failed request certainly delivered nothing. Everything else (timeout, dropped connection, 5xx, unreadable or incomplete
+ * answer) is open: Expo may have accepted the messages.
+ */
+function certainlyNotSent(err: unknown): boolean {
+  if (err instanceof PushRejectedError) return true;
+  const code = (err as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+  return typeof code === "string" && NOT_SENT_CODES.has(code);
+}
+
 async function expoPost(path: string, body: unknown): Promise<unknown> {
   const headers: Record<string, string> = { accept: "application/json", "content-type": "application/json" };
   if (process.env.EXPO_ACCESS_TOKEN) headers.authorization = `Bearer ${process.env.EXPO_ACCESS_TOKEN}`;
   const doFetch = pushFetch ?? ((endpoint, init) => fetch(endpoint, init));
   const res = await doFetch(`${expoBaseUrl()}${path}`, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(20_000) });
   // Status only: the response body may echo tokens and must never end up in jobs.last_error.
-  if (!res.ok) throw new Error(`expo push api responded ${res.status}`);
+  if (!res.ok) {
+    const message = `expo push api responded ${res.status}`;
+    // 408 is a timeout on the other side, not a refusal.
+    throw res.status >= 400 && res.status < 500 && res.status !== 408 ? new PushRejectedError(message) : new Error(message);
+  }
   return res.json();
 }
 
@@ -191,6 +211,8 @@ export function genericPushText(eventKey: string | null, template: DeliveryConte
 
 interface PendingDelivery {
   id: string;
+  /** Platform notification: never sent again once it is unclear whether the device got it. */
+  platform: boolean;
   messages: Array<{ tokenId: string; message: ExpoMessage }>;
 }
 
@@ -217,8 +239,9 @@ async function disableTokens(tokenIds: string[]): Promise<void> {
  * Job handler `notify.push`: sends the queued push deliveries named in the payload (`deliveryIds`). Idempotent: every row is claimed
  * `queued` -> `sending` right before its request, so a second runner never sends it again. A `sending` row left behind by an earlier
  * attempt (the process died around the request) is sent again by a later attempt, except a platform notification: nobody knows whether
- * the device got it, the in-app copy exists anyway, so it ends `failed` (`push_unconfirmed`) instead of arriving twice.
- * A transport failure throws (queue retry with backoff); on the last attempt the remaining deliveries become `failed`. Per-token errors from Expo mark the delivery `failed` only when no device accepted the message.
+ * the device got it, the in-app copy exists anyway, so it ends `failed` (`push_unconfirmed`) instead of arriving twice. The same goes
+ * for a platform notification whose request failed without a clear refusal (`certainlyNotSent`).
+ * Any other transport failure throws (queue retry with backoff); on the last attempt the remaining deliveries become `failed`. Per-token errors from Expo mark the delivery `failed` only when no device accepted the message.
  */
 export async function handlePushDelivery(job: JobContext): Promise<void> {
   const ids = Array.isArray(job.payload.deliveryIds) ? job.payload.deliveryIds.filter((v): v is string => typeof v === "string").slice(0, PUSH_DELIVERIES_PER_JOB) : [];
@@ -276,6 +299,7 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
     const platform = row.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY ? platformTexts.get(row.refId ?? "") : undefined;
     pending.push({
       id: row.id,
+      platform: row.eventKey === PLATFORM_NOTIFICATION_EVENT_KEY,
       messages: own.map((t) => ({
         tokenId: t.id,
         message: {
@@ -330,13 +354,20 @@ export async function handlePushDelivery(job: JobContext): Promise<void> {
     } catch (err) {
       const message = err instanceof Error ? err.message : "push_failed";
       logger.error({ deliveries: chunk.length, attempt: job.attempt, final, errMessage: message.slice(0, 120) }, "[notify] push request failed");
+      const unclear = certainlyNotSent(err) ? [] : chunk.filter((d) => d.platform).map((d) => d.id);
+      if (unclear.length) {
+        for (let n = 0; n < unclear.length; n++) incCounter("app_push_total", { result: "failed" });
+        await db.update(messageDeliveries).set({ status: "failed", errorCode: "push_unconfirmed" }).where(and(inArray(messageDeliveries.id, unclear), eq(messageDeliveries.status, "sending")));
+      }
+      const retry = chunk.filter((d) => !unclear.includes(d.id)).map((d) => d.id);
+      const open = [...retry, ...chunks.slice(chunks.indexOf(planned) + 1).flat().map((d) => d.id)];
+      if (open.length === 0) return;
       if (final) {
-        const open = [...chunk, ...chunks.slice(chunks.indexOf(planned) + 1).flat()].map((d) => d.id);
         for (let n = 0; n < open.length; n++) incCounter("app_push_total", { result: "failed" });
         await db.update(messageDeliveries).set({ status: "failed", errorCode: "push_failed", attempts: job.attempt }).where(and(inArray(messageDeliveries.id, open), OPEN));
         return;
       }
-      await db.update(messageDeliveries).set({ status: "queued" }).where(and(inArray(messageDeliveries.id, chunk.map((d) => d.id)), eq(messageDeliveries.status, "sending")));
+      if (retry.length) await db.update(messageDeliveries).set({ status: "queued" }).where(and(inArray(messageDeliveries.id, retry), eq(messageDeliveries.status, "sending")));
       // Deliberately no `cause`: keeps provider response details out of jobs.last_error.
       // eslint-disable-next-line preserve-caught-error
       throw new Error("push delivery failed");
