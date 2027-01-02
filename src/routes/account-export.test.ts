@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { and, eq, getTableColumns, inArray } from "drizzle-orm";
 import { Hono } from "hono";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { auth } from "../auth/auth.js";
 import { account, organization, session, twoFactor, user, verification } from "../auth/auth-schema.js";
@@ -15,10 +15,16 @@ import { jobs } from "../db/schema/jobs.js";
 import { notification, notificationState } from "../db/schema/notifications.js";
 import { rateLimitEvents } from "../db/schema/rate-limits.js";
 import { toAppError } from "../lib/errors.js";
-import { EMAIL_JOB_TYPE, handleEmailDelivery, setMailSender, type MailSender } from "../lib/notify/index.js";
+import { ACCOUNT_EXPORT_EVENT_KEY, EMAIL_JOB_TYPE, handleEmailDelivery, setMailSender, type MailSender } from "../lib/notify/index.js";
 import { buildAccountExport } from "../lib/privacy/account-export.js";
 import { purgeAccountExportRequests } from "../lib/privacy/account-export-request.js";
 import { accountExportRoutes, adminDataExportRoutes } from "./account-export.js";
+
+const queue = vi.hoisted(() => ({ fail: false }));
+vi.mock("../lib/jobs/queue.js", async (original) => {
+  const actual = await original<typeof import("../lib/jobs/queue.js")>();
+  return { ...actual, enqueue: (...args: Parameters<typeof actual.enqueue>) => (queue.fail ? Promise.reject(new Error("queue down")) : actual.enqueue(...args)) };
+});
 
 /** Account export (Art. 15): content boundaries (no secrets, no club content, no other people), delivery, rights, limits, audit. */
 
@@ -270,6 +276,22 @@ describe("POST /admin/data-export/:userId", () => {
 
     for (let i = 0; i < 3; i++) expect((await sendExport("admin", ids.ben!)).status).toBe(202);
     expect((await sendExport("admin", ids.ben!)).status).toBe(429);
+  });
+
+  it("leaves no record, delivery or audit entry behind when the mail cannot be queued", async () => {
+    const traces = async () => [
+      await db.$count(accountExportRequests, eq(accountExportRequests.userId, ids.anna!)),
+      await db.$count(messageDeliveries, and(eq(messageDeliveries.userId, ids.anna!), eq(messageDeliveries.eventKey, ACCOUNT_EXPORT_EVENT_KEY))),
+      await db.$count(auditLog, and(eq(auditLog.eventType, "admin.account_export"), eq(auditLog.subjectId, ids.anna!))),
+    ];
+    const before = await traces();
+    queue.fail = true;
+    try {
+      expect((await sendExport("admin", ids.anna!)).status).toBe(500);
+    } finally {
+      queue.fail = false;
+    }
+    expect(await traces()).toEqual(before);
   });
 
   it("limits the exports of one admin per hour", async () => {

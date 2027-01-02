@@ -16,7 +16,8 @@ import { EMAIL_JOB_TYPE, PUSH_JOB_TYPE, type DeliveryContent, type NotificationC
 /**
  * Central delivery layer (Wave 9 B6, ADR-006). `notify` writes one `message_deliveries` row per recipient and channel
  * (the proof of delivery) and schedules one `notify.email` job per queued mail; the in-app copy is the delivery row itself
- * (inbox). It must be called AFTER the business transaction committed. Use `notifySafely` where a failure must never
+ * (inbox). It must be called AFTER the business transaction committed, or with that transaction as `executor` when message and business
+ * write may only exist together. Use `notifySafely` where a failure must never
  * surface to the caller.
  */
 
@@ -118,7 +119,12 @@ function effectiveChannels(input: NotifyInput, template: NotifyTemplate): Commun
 
 type DeliveryInsert = typeof messageDeliveries.$inferInsert;
 
-export async function notify(input: NotifyInput): Promise<NotifyResult> {
+/**
+ * With a transaction as `executor` the deliveries and their jobs are written in it; lookups (audience, preferences, club) still use the
+ * pool, so keep such calls to explicit recipients. Not for `immediate`, which sends before the caller's commit.
+ */
+export async function notify(input: NotifyInput, executor: Pick<typeof db, "transaction"> = db): Promise<NotifyResult> {
+  if (input.immediate && executor !== db) throw new Error("notify with immediate cannot run inside a transaction");
   if ((input.audience === undefined) === (input.recipients === undefined)) throw new Error("notify needs exactly one of audience / recipients");
   if (input.audience !== undefined && input.clubId === null) throw new Error("notify with an audience needs a clubId");
   if (input.announcementId !== undefined && input.clubId === null) throw new Error("notify for an announcement needs a clubId");
@@ -198,7 +204,7 @@ export async function notify(input: NotifyInput): Promise<NotifyResult> {
 
   const immediateIds: string[] = [];
   const pushIds: string[] = [];
-  await db.transaction(async (tx) => {
+  await executor.transaction(async (tx) => {
     for (let i = 0; i < rows.length; i += INSERT_CHUNK) {
       const chunk = rows.slice(i, i + INSERT_CHUNK);
       const inserted = await tx.insert(messageDeliveries).values(chunk).onConflictDoNothing().returning({ id: messageDeliveries.id, channel: messageDeliveries.channel, status: messageDeliveries.status });

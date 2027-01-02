@@ -37,21 +37,24 @@ export async function requestAccountExport(input: { userId: string; adminId: str
   if (!canSendMail()) throw new ServiceUnavailableError("Mail sending is not configured", { details: { code: "mail_not_configured" } });
   await enforceLimit({ bucket: "account-export.target", subject: target.id, windowMs: DAY_MS, max: PER_ACCOUNT_AND_DAY }, "This account already received several exports today, try again tomorrow");
 
-  const request = await db.transaction(async (tx) => {
+  // One transaction: without the mail there is neither a record nor an audit entry claiming that an export was sent.
+  return db.transaction(async (tx) => {
     const [row] = await tx.insert(accountExportRequests).values({ userId: target.id, requestedBy: input.adminId, reason: input.reason }).returning({ id: accountExportRequests.id, createdAt: accountExportRequests.createdAt });
     await writeAudit(tx, { eventType: "admin.account_export", subjectId: target.id, clubId: null, actorUserId: input.adminId, payload: { exportRequestId: row!.id, userId: target.id } });
+    await notify(
+      {
+        clubId: null,
+        class: "mandatory",
+        eventKey: ACCOUNT_EXPORT_EVENT_KEY,
+        refId: row!.id,
+        recipients: [{ userId: target.id, name: target.name, email: target.email }],
+        content: { ...TEXT, template: "notice" },
+        channels: ["email"],
+      },
+      tx,
+    );
     return row!;
   });
-  await notify({
-    clubId: null,
-    class: "mandatory",
-    eventKey: ACCOUNT_EXPORT_EVENT_KEY,
-    refId: request.id,
-    recipients: [{ userId: target.id, name: target.name, email: target.email }],
-    content: { ...TEXT, template: "notice" },
-    channels: ["email"],
-  });
-  return request;
 }
 
 /** Retention: removes the record of sent exports after three years. */
