@@ -7,7 +7,7 @@ import { db } from "../db/client.js";
 import { writeAudit } from "../lib/audit.js";
 import { ForbiddenError, ValidationError } from "../lib/errors.js";
 import { accountExportFilename, renderAccountExport } from "../lib/privacy/account-export.js";
-import { requestAccountExport } from "../lib/privacy/account-export-request.js";
+import { listAccountExportRequests, requestAccountExport } from "../lib/privacy/account-export-request.js";
 import { dbRateLimit, envInt, HOUR_MS } from "../lib/rate-limits.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { adminGuard, sessionGuard, type SessionEnv } from "../middleware/session-guard.js";
@@ -17,6 +17,7 @@ import { adminGuard, sessionGuard, type SessionEnv } from "../middleware/session
  *
  *   GET  /me/account-export            the caller's own account as a JSON download
  *   POST /admin/data-export/:userId    platform admin: mail it to the verified address of the account (never to the admin)
+ *   GET  /admin/data-export/requests   platform admin: the requests and whether their mail went out
  */
 
 const userSubject = (c: Context) => (c as Context<SessionEnv>).get("user").id;
@@ -52,6 +53,17 @@ adminDataExportRoutes.use("*", adminGuard);
 
 // strict: an address in the body is an error, not something to ignore silently.
 const exportBody = z.strictObject({ reason: z.string().trim().min(10).max(1000) });
+
+adminDataExportRoutes.get(
+  "/requests",
+  zValidator("query", z.object({ userId: z.string().min(1).max(200).optional() }), (result) => {
+    if (!result.success) throw new ValidationError("Invalid query", { details: result.error.issues });
+  }),
+  async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    return c.json({ data: await listAccountExportRequests(c.req.valid("query").userId) });
+  },
+);
 
 adminDataExportRoutes.post(
   "/:userId",

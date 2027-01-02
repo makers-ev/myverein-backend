@@ -70,7 +70,7 @@ const clearLimits = () => db.delete(rateLimitEvents).where(inArray(rateLimitEven
 beforeAll(async () => {
   process.env.MAIL_SEND_RATE = "0";
   await signUp("admin", "admin");
-  for (const label of ["anna", "ben", "owner", "fresh", "moved"]) await signUp(label);
+  for (const label of ["anna", "ben", "owner", "fresh", "moved", "status"]) await signUp(label);
 
   clubId = (await auth.api.createOrganization({ body: { name: `Axp Club ${sfx}`, slug: `axp-${sfx}`, userId: ids.owner! } }))!.id;
   await auth.api.addMember({ body: { userId: ids.anna!, organizationId: clubId, role: "member" } });
@@ -178,6 +178,57 @@ describe("GET /me/account-export", () => {
     const rows = await db.select().from(auditLog).where(and(eq(auditLog.eventType, "account.export"), eq(auditLog.subjectId, ids.ben!)));
     expect(rows).toHaveLength(5);
     expect(Object.keys(rows[0]!.payload as object).sort()).toEqual(["bytes", "userId"]);
+  });
+});
+
+describe("GET /admin/data-export/requests", () => {
+  const list = async (userId: string) => ((await (await call("admin", `/admin/data-export/requests?userId=${userId}`)).json()) as Json).data as Json[];
+  const run = async (requestId: string, attempt: number) => {
+    const [row] = await db.select().from(messageDeliveries).where(eq(messageDeliveries.refId, requestId));
+    return handleEmailDelivery({ id: randomUUID(), type: EMAIL_JOB_TYPE, payload: { deliveryId: row!.id }, attempt, maxAttempts: 2 });
+  };
+  const request = async () => ((await (await sendExport("admin", ids.status!)).json()) as Json).data.id as string;
+
+  it("is for platform admins only", async () => {
+    for (const who of [null, "anna"]) expect((await call(who, `/admin/data-export/requests?userId=${ids.anna}`)).status).toBe(401);
+    expect((await call("admin", "/admin/data-export/requests?userId=")).status).toBe(422);
+    expect((await call("admin", "/admin/data-export/requests")).status).toBe(200);
+    expect(await list("nope")).toEqual([]);
+  });
+
+  it("shows queued, sent and a final failure of the mail server, without the address", async () => {
+    const id = await request();
+    expect(await list(ids.status!)).toEqual([{ id, userId: ids.status, requestedBy: ids.admin, reason: REASON, createdAt: expect.any(String), status: "queued", code: null, sentAt: null }]);
+    setMailSender(async () => {
+      throw Object.assign(new Error("refused"), { code: "EENVELOPE" });
+    });
+    await expect(run(id, 1)).rejects.toThrow();
+    expect((await list(ids.status!))[0]).toMatchObject({ status: "queued", code: null }); // will be repeated
+    await run(id, 2);
+    expect((await list(ids.status!))[0]).toMatchObject({ id, status: "failed", code: "EENVELOPE", sentAt: null });
+
+    setMailSender(async () => undefined);
+    const second = await request();
+    await run(second, 1);
+    const rows = await list(ids.status!);
+    expect(rows.map((r) => [r.id, r.status])).toEqual([[second, "sent"], [id, "failed"]]);
+    expect(rows[0]!.sentAt).toEqual(expect.any(String));
+    expect(JSON.stringify(rows)).not.toContain(emailOf("status"));
+  });
+
+  it("ends at once, without further attempts, when the address is not verified or the export is too large", async () => {
+    const unverified = await request();
+    await db.update(user).set({ emailVerified: false }).where(eq(user.id, ids.status!));
+    await run(unverified, 1);
+    expect((await list(ids.status!))[0]).toMatchObject({ id: unverified, status: "failed", code: "address_not_verified" });
+    await db.update(user).set({ emailVerified: true }).where(eq(user.id, ids.status!));
+
+    const big = await request();
+    const [n] = await db.insert(notification).values({ kind: "admin", targetUserId: ids.status!, translations: { de: { title: "T", body: "x".repeat(5 * 1024 * 1024) } } }).returning({ id: notification.id });
+    notificationIds.push(n!.id);
+    await run(big, 1);
+    expect((await list(ids.status!))[0]).toMatchObject({ id: big, status: "failed", code: "export_too_large" });
+    expect(sent).toHaveLength(0);
   });
 });
 

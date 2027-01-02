@@ -1,8 +1,9 @@
-import { eq, lt } from "drizzle-orm";
+import { and, desc, eq, lt, sql } from "drizzle-orm";
 
 import { user } from "../../auth/auth-schema.js";
 import { db } from "../../db/client.js";
 import { accountEmailChanges, accountExportRequests } from "../../db/schema/account-export.js";
+import { messageDeliveries } from "../../db/schema/communication.js";
 import { writeAudit } from "../audit.js";
 import { ConflictError, NotFoundError, ServiceUnavailableError } from "../errors.js";
 import { notify } from "../notify/dispatcher.js";
@@ -54,6 +55,46 @@ export async function requestAccountExport(input: { userId: string; adminId: str
       tx,
     );
     return row!;
+  });
+}
+
+export interface AccountExportRequestView {
+  id: string;
+  userId: string;
+  /** Platform admin who asked; NULL once that account is gone. */
+  requestedBy: string | null;
+  reason: string;
+  createdAt: Date;
+  /** `queued` includes attempts that will be repeated; `sent` = accepted by the mail server; `failed` is final. */
+  status: "queued" | "sent" | "failed";
+  /** Why it failed (`address_not_verified`, `export_too_large`, `job_dead`, code of the mail server, ...); NULL otherwise. */
+  code: string | null;
+  sentAt: Date | null;
+}
+
+const LIST_LIMIT = 50;
+
+/** The newest requests (of one account) with the outcome of their mail. Never an address or the content. */
+export async function listAccountExportRequests(userId?: string): Promise<AccountExportRequestView[]> {
+  const rows = await db
+    .select({
+      id: accountExportRequests.id,
+      userId: accountExportRequests.userId,
+      requestedBy: accountExportRequests.requestedBy,
+      reason: accountExportRequests.reason,
+      createdAt: accountExportRequests.createdAt,
+      delivery: messageDeliveries.status,
+      errorCode: messageDeliveries.errorCode,
+      sentAt: messageDeliveries.sentAt,
+    })
+    .from(accountExportRequests)
+    .leftJoin(messageDeliveries, and(eq(messageDeliveries.eventKey, ACCOUNT_EXPORT_EVENT_KEY), eq(messageDeliveries.refId, sql`${accountExportRequests.id}::text`)))
+    .where(userId === undefined ? undefined : eq(accountExportRequests.userId, userId))
+    .orderBy(desc(accountExportRequests.createdAt), desc(accountExportRequests.id))
+    .limit(LIST_LIMIT);
+  return rows.map(({ delivery, errorCode, ...r }) => {
+    const status = delivery === "sent" ? "sent" : delivery === "queued" || delivery === "sending" ? "queued" : "failed";
+    return { ...r, status, code: status === "failed" ? (errorCode ?? delivery ?? "not_queued") : null };
   });
 }
 

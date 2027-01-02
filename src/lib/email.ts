@@ -111,7 +111,7 @@ export async function sendEmail({
     if (error) {
       recordMail("failed");
       // Name only: the message of a provider error may carry the recipient.
-      if (sensitive) throw new Error("send_failed");
+      if (sensitive) throw Object.assign(new Error("send_failed"), { code: "send_failed" });
       logger.warn({ subject, errName: (error as { name?: string }).name }, "[email] resend rejected the mail");
       return;
     }

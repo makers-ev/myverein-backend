@@ -8,6 +8,7 @@ import { messageDeliveries } from "../../db/schema/communication.js";
 import { normalizeEmail } from "../audience.js";
 import { accountExportAttachment } from "../privacy/account-export.js";
 import type { EmailAttachment } from "../email.js";
+import { AppError } from "../errors.js";
 import { LOGO_CID, LOGO_PATH } from "../emailTemplate.js";
 import { logger } from "../logger.js";
 import { optedOutDeliveryIds, withdrawnAnnouncementIds } from "./guards.js";
@@ -65,7 +66,15 @@ export async function handleEmailDelivery(job: JobContext): Promise<void> {
   // the job or the object storage. NULL = the account is gone or the address is no longer its verified one: nothing is sent.
   let exportFile: EmailAttachment | null = null;
   if (delivery.eventKey === ACCOUNT_EXPORT_EVENT_KEY) {
-    exportFile = await accountExportAttachment(delivery.userId, delivery.address);
+    try {
+      exportFile = await accountExportAttachment(delivery.userId, delivery.address);
+    } catch (err) {
+      // Too large stays too large: no further attempts. Anything else (database) is retried by the queue.
+      if (!(err instanceof AppError) || err.status !== 413) throw err;
+      await db.update(messageDeliveries).set({ status: "failed", attempts: job.attempt, errorCode: "export_too_large" }).where(open);
+      logger.error({ deliveryId }, "[notify] account export is too large to be mailed");
+      return;
+    }
     if (!exportFile) {
       await db.update(messageDeliveries).set({ status: "skipped", errorCode: "address_not_verified" }).where(open);
       return;
