@@ -6,6 +6,8 @@ import { db } from "../../db/client.js";
 import { clubSettings } from "../../db/schema/club-settings.js";
 import { messageDeliveries } from "../../db/schema/communication.js";
 import { normalizeEmail } from "../audience.js";
+import { accountExportAttachment } from "../privacy/account-export.js";
+import type { EmailAttachment } from "../email.js";
 import { LOGO_CID, LOGO_PATH } from "../emailTemplate.js";
 import { logger } from "../logger.js";
 import { optedOutDeliveryIds, withdrawnAnnouncementIds } from "./guards.js";
@@ -13,9 +15,9 @@ import type { JobContext } from "../jobs/registry.js";
 import { getMailSender, waitForMailSlot } from "./mailer.js";
 import { oneLine, renderNotifyEmail } from "./templates.js";
 import { unsubscribeHeaders, unsubscribeUrlFor } from "./unsubscribe.js";
-import type { DeliveryContent } from "./types.js";
+import { ACCOUNT_EXPORT_EVENT_KEY, type DeliveryContent } from "./types.js";
 
-const logoAttachment = [{ filename: "logo.png", path: LOGO_PATH, cid: LOGO_CID }];
+const logoAttachment: EmailAttachment[] = [{ filename: "logo.png", path: LOGO_PATH, cid: LOGO_CID }];
 
 function errorCode(err: unknown): string {
   const e = err as { code?: unknown; responseCode?: unknown; name?: unknown } | undefined;
@@ -57,6 +59,17 @@ export async function handleEmailDelivery(job: JobContext): Promise<void> {
   if (!delivery.address || !content) {
     await db.update(messageDeliveries).set({ status: "skipped_no_address", errorCode: "no_address" }).where(open);
     return;
+  }
+
+  // The account export is built here, at the last moment, and only ever exists inside this mail: nothing is stored in the delivery,
+  // the job or the object storage. NULL = the account is gone or the address is no longer its verified one: nothing is sent.
+  let exportFile: EmailAttachment | null = null;
+  if (delivery.eventKey === ACCOUNT_EXPORT_EVENT_KEY) {
+    exportFile = await accountExportAttachment(delivery.userId, delivery.address);
+    if (!exportFile) {
+      await db.update(messageDeliveries).set({ status: "skipped", errorCode: "address_not_verified" }).where(open);
+      return;
+    }
   }
 
   const claimed = await db
@@ -102,7 +115,9 @@ export async function handleEmailDelivery(job: JobContext): Promise<void> {
       to: delivery.address,
       subject: oneLine(subject),
       html,
-      attachments: logoAttachment,
+      attachments: exportFile ? [...logoAttachment, exportFile] : logoAttachment,
+      // Never fall back to logging a mail that carries personal data, and treat a rejection by the provider as a failure.
+      ...(exportFile ? { sensitive: true } : {}),
       fromName,
       replyTo,
       ...(unsubscribeUrl ? { headers: unsubscribeHeaders(unsubscribeUrl) } : {}),

@@ -5,6 +5,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import * as authSchema from "../auth/auth-schema.js";
 import { logger } from "../lib/logger.js";
 import { registerDbPoolMetrics } from "../lib/metrics.js";
+import * as accountExportSchema from "./schema/account-export.js";
 import * as absencesSchema from "./schema/absences.js";
 import * as assemblySchema from "./schema/assembly.js";
 import * as auditLogSchema from "./schema/audit-log.js";
@@ -122,6 +123,7 @@ export const schema = {
   ...jobsSchema,
   ...rateLimitsSchema,
   ...communicationSchema,
+  ...accountExportSchema,
   ...absencesSchema,
   ...assemblySchema,
   ...clubPrivacyNoticesSchema,

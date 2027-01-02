@@ -9,9 +9,9 @@ import { enqueue } from "../jobs/queue.js";
 import { handleEmailDelivery } from "./email-job.js";
 import { clubMailLanguage } from "../club-settings.js";
 import { DEFAULT_MAIL_LANGUAGE } from "./i18n.js";
-import { loadPrefResolver } from "./preferences.js";
+import { loadPrefResolver, pushOffEverywhere } from "./preferences.js";
 import { PUSH_DELIVERIES_PER_JOB } from "./push.js";
-import { CORE_NOTIFICATION_CATEGORIES, EMAIL_JOB_TYPE, PUSH_JOB_TYPE, type DeliveryContent, type NotificationCategory, type NotifyInput, type NotifyRecipient, type NotifyResult, type NotifyTemplate } from "./types.js";
+import { EMAIL_JOB_TYPE, PUSH_JOB_TYPE, type DeliveryContent, type NotificationCategory, type NotifyInput, type NotifyRecipient, type NotifyResult, type NotifyTemplate } from "./types.js";
 
 /**
  * Central delivery layer (Wave 9 B6, ADR-006). `notify` writes one `message_deliveries` row per recipient and channel
@@ -88,7 +88,7 @@ async function loadOptOut(category: string, targets: Target[], clubId: string | 
   if (userIds.length + memberIds.length === 0) return NEVER;
   const isEnabled = await loadPrefResolver({ userIds, clubMemberIds: memberIds, clubIds: [clubId] });
   const subject = (t: Target) => ({ userId: t.userId, clubMemberId: t.clubMemberId, clubId });
-  if (pushOnlyIfAllOff) return (channel, t) => channel === "push" && CORE_NOTIFICATION_CATEGORIES.every((c) => !isEnabled(subject(t), c, "push"));
+  if (pushOnlyIfAllOff) return (channel, t) => channel === "push" && pushOffEverywhere(isEnabled, subject(t));
   return (channel, t) => !isEnabled(subject(t), category, channel);
 }
 

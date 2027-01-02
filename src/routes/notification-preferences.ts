@@ -11,7 +11,7 @@ import { notificationPreferences } from "../db/schema/communication.js";
 import { EXCLUDED_RECIPIENT_STATUSES } from "../lib/audience.js";
 import { hasClubPermission, roleTypesWithPermission } from "../lib/club-permissions.js";
 import { ForbiddenError, NotFoundError, ValidationError } from "../lib/errors.js";
-import { BOARD_CATEGORY, NOTIFICATION_CATEGORIES, type NotificationCategory } from "../lib/notify/types.js";
+import { BOARD_CATEGORY, CORE_NOTIFICATION_CATEGORIES, NOTIFICATION_CATEGORIES, PLATFORM_CATEGORY, type NotificationCategory } from "../lib/notify/types.js";
 import { verifyUnsubscribeToken, type UnsubscribePayload } from "../lib/notify/unsubscribe-token.js";
 import { dbRateLimit, envInt, HOUR_MS } from "../lib/rate-limits.js";
 import { clubGuard, type ClubEnv } from "../middleware/club-guard.js";
@@ -122,20 +122,24 @@ async function holdsBoardRole(userId: string, clubId: string | null): Promise<bo
   return rows.length > 0;
 }
 
-/** `board` is only listed for accounts that can receive it; everybody else keeps the three categories every client knows. */
+/**
+ * `board` is only listed for accounts that can receive it. `platform` (announcements of the platform operator) only exists globally and
+ * has no e-mail channel. `pushOffEverywhere`: push is off in every core category, which also silences the platform push.
+ */
 function shapePrefs(loaded: LoadedPrefs, includeBoard: boolean, clubId: string | null) {
   const { prefs, overrides } = loaded;
   return {
     clubId,
-    categories: NOTIFICATION_CATEGORIES.filter((category) => includeBoard || category !== BOARD_CATEGORY).map((category) => ({
+    categories: NOTIFICATION_CATEGORIES.filter((category) => (includeBoard || category !== BOARD_CATEGORY) && (clubId === null || category !== PLATFORM_CATEGORY)).map((category) => ({
       category,
       channels: [
         { channel: "in_app", enabled: true, switchable: false },
-        { channel: "email", enabled: prefs[category].email, switchable: true },
+        ...(category === PLATFORM_CATEGORY ? [] : [{ channel: "email", enabled: prefs[category].email, switchable: true }]),
         { channel: "push", enabled: prefs[category].push, switchable: true },
       ],
     })),
     mandatory: MANDATORY_CLASSES.map((key) => ({ key, switchable: false })),
+    pushOffEverywhere: CORE_NOTIFICATION_CATEGORIES.every((category) => !prefs[category].push),
     ...(clubId ? { overrides: overrides.filter((o) => includeBoard || o.category !== BOARD_CATEGORY) } : {}),
   };
 }
@@ -173,6 +177,8 @@ notificationPreferenceRoutes.put("/", zValidator("json", putSchema, validationHo
     if (!(NOTIFICATION_CATEGORIES as readonly string[]).includes(p.category)) throw new ValidationError("Unknown category", { details: { category: p.category } });
     if (p.channel === "in_app") throw new ValidationError("The in-app channel cannot be switched off", { details: { code: "channel_not_switchable", channel: p.channel } });
     if (!(SWITCHABLE_CHANNELS as readonly string[]).includes(p.channel)) throw new ValidationError("Unknown channel", { details: { channel: p.channel } });
+    if (p.category === PLATFORM_CATEGORY && p.channel === "email") throw new ValidationError("Platform announcements are never sent by e-mail", { details: { code: "channel_not_switchable", channel: p.channel } });
+    if (p.category === PLATFORM_CATEGORY && clubId !== null) throw new ValidationError("Platform announcements have no club-specific setting", { details: { code: "category_not_per_club", category: p.category } });
     // `enabled: null` removes the club-specific override again (back to the global default); the global default itself has nothing to reset.
     if (p.enabled === null && clubId === null) throw new ValidationError("Only a club-specific setting can be reset", { details: { code: "reset_needs_club", category: p.category, channel: p.channel } });
     changes.set(`${p.category}:${p.channel}`, { category: p.category as NotificationCategory, channel: p.channel as SwitchableChannel, enabled: p.enabled });
@@ -281,7 +287,7 @@ const wantsHtml = (c: Context) => (c.req.header("accept") ?? "").includes("text/
 const INVALID = "This link is invalid or has expired";
 
 const esc = (v: string) => v.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
-const CATEGORY_LABEL: Record<NotificationCategory, string> = { announcements: "Ankündigungen", events: "Termine", reminders: "Erinnerungen", board: "Vorstandsmeldungen" };
+const CATEGORY_LABEL: Record<NotificationCategory, string> = { announcements: "Ankündigungen", events: "Termine", reminders: "Erinnerungen", board: "Vorstandsmeldungen", platform: "Plattform-Ankündigungen" };
 
 function page(title: string, body: string): string {
   return `<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)}</title></head><body style="font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem"><h1 style="font-size:1.25rem">${esc(title)}</h1>${body}</body></html>`;

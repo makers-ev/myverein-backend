@@ -66,6 +66,19 @@ describe("push tokens (B8)", () => {
     expect(rows[0]).toMatchObject({ userId: a.userId, platform: "ios", appVersion: "1.2.3", disabledAt: null });
   });
 
+  it("stores the base language of the app, keeps it when an older app omits it and rejects nonsense", async () => {
+    const languageOf = async () => (await db.select({ language: pushTokens.language }).from(pushTokens).where(eq(pushTokens.token, tok("lang"))))[0]!.language;
+    const body = { token: tok("lang"), platform: "ios" };
+    await call(a, "", { body });
+    expect(await languageOf()).toBeNull();
+    await call(a, "", { body: { ...body, language: "EN-us" } });
+    expect(await languageOf()).toBe("en");
+    await call(a, "", { body });
+    expect(await languageOf()).toBe("en");
+    expect((await call(a, "", { body: { ...body, language: "deutsch!" } })).status).toBe(422);
+    await db.delete(pushTokens).where(eq(pushTokens.token, tok("lang")));
+  });
+
   it("re-assigns a token of another account to the caller without revealing the previous owner", async () => {
     await call(a, "", { body: { token: tok("shared"), platform: "android" } });
     await db.update(pushTokens).set({ disabledAt: new Date() }).where(eq(pushTokens.token, tok("shared")));

@@ -39,6 +39,10 @@ export const AUDIT_EVENTS = {
   "admin.club_deletion_reject": spec(["proposalId"]),
   "admin.club_deletion_unhold": spec(["requestId"]),
   "admin.job_retry": spec(["actor", "type"]),
+  // The reason for sending an account export lives in `account_export_requests`; neither event ever carries the exported data.
+  "account.export": spec(["bytes", "userId"]),
+  "admin.account_export": spec(["exportRequestId", "userId"]),
+  "admin.notification_create": spec(["broadcast", "notificationId", "push", "recipients"]),
   "admin.user_remove": spec(["userId"]),
   "attendance.export": spec(["clubId", "rows", "scope"]),
   "audit_log.export": spec(["clubId", "filters", "rows"]),

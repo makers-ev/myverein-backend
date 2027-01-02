@@ -116,6 +116,8 @@ export const pushTokens = pgTable(
     token: text("token").notNull().unique("push_tokens_token_uidx"),
     platform: text("platform").notNull(),
     appVersion: text("app_version"),
+    // Base language the app is set to on this device (`de`, `en`, ...); NULL = unknown (German). Only used for the text of platform pushes.
+    language: text("language"),
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
     disabledAt: timestamp("disabled_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

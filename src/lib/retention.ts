@@ -6,6 +6,7 @@ import { deleteFinishedJobs } from "./jobs/queue.js";
 import { logger } from "./logger.js";
 import { purgeRateLimitEvents } from "./rate-limits.js";
 import { runDocumentRetention } from "./document-retention.js";
+import { purgeAccountExportRequests } from "./privacy/account-export-request.js";
 import { runRetentionRules } from "./retention/sweep.js";
 
 /**
@@ -174,6 +175,11 @@ export function registerRetentionTasks(): void {
       const r = await runDocumentRetention(now);
       return { affected: r.marked + r.deleted };
     },
+  });
+  registerRetentionTask({
+    key: "account-export-requests",
+    description: "Delete the record (who, when, reason) of account exports sent by the platform after three years",
+    run: async ({ now }) => ({ affected: await purgeAccountExportRequests(now) }),
   });
   registerRetentionTask({
     key: "rate-limit-events",

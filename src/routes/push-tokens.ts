@@ -31,6 +31,14 @@ const registerSchema = z.object({
   token: z.string().trim().max(300).regex(EXPO_TOKEN, "token must be an Expo push token"),
   platform: z.enum(["ios", "android"]),
   appVersion: z.string().trim().min(1).max(40).optional(),
+  /** Language the app is set to (`de`, `en`, `de-AT`); stored as the base language, used for the text of platform pushes. */
+  language: z
+    .string()
+    .trim()
+    .max(20)
+    .regex(/^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})*$/, "language must be a language tag such as de or en")
+    .transform((v) => v.split(/[-_]/)[0]!.toLowerCase())
+    .optional(),
 });
 
 const validationHook = (result: { success: boolean; error?: { issues: unknown } }) => {
@@ -59,8 +67,8 @@ pushTokenRoutes.post("/", perUserLimit, zValidator("json", registerSchema, valid
     }
     await tx
       .insert(pushTokens)
-      .values({ userId, token: body.token, platform: body.platform, appVersion: body.appVersion ?? null, lastSeenAt: now })
-      .onConflictDoUpdate({ target: pushTokens.token, set: { userId, platform: body.platform, appVersion: body.appVersion ?? null, lastSeenAt: now, disabledAt: null } });
+      .values({ userId, token: body.token, platform: body.platform, appVersion: body.appVersion ?? null, language: body.language ?? null, lastSeenAt: now })
+      .onConflictDoUpdate({ target: pushTokens.token, set: { userId, platform: body.platform, appVersion: body.appVersion ?? null, ...(body.language ? { language: body.language } : {}), lastSeenAt: now, disabledAt: null } });
   });
   c.header("Cache-Control", "private, no-store");
   return c.json({ data: { registered: true } });
