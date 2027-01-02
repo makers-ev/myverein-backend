@@ -6,7 +6,7 @@ import { ADMIN_NOTIFICATION_PUSH_JOB_TYPE, DELIVERY_REAPER_INTERVAL_MS, DELIVERY
 
 export { notify, notifyInBackground, notifySafely } from "./dispatcher.js";
 export { audienceCounts, enqueueAdminNotificationPush, handleAdminNotificationPush, type AudienceCounts } from "./admin-notification-push.js";
-export { handleEmailDelivery, reapDeadDeliveries } from "./email-job.js";
+export { handleEmailDelivery, reapDeadDeliveries, releaseClaimedDeliveries } from "./email-job.js";
 export { canSendMail, getMailSender, mailSendRate, resetMailThrottle, setMailSender, waitForMailSlot, type MailSender } from "./mailer.js";
 export { genericPushText, handlePushDelivery, handlePushReceipts, pushDataFor, setPushFetch, type PushFetch } from "./push.js";
 export { renderNotifyEmail, textToHtml, type RenderMailInput } from "./templates.js";

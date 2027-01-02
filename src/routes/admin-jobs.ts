@@ -8,6 +8,7 @@ import { isUuid } from "../lib/club-members.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { adminGuard, type SessionEnv } from "../middleware/session-guard.js";
 import { writeAudit } from "../lib/audit.js";
+import { releaseClaimedDeliveries } from "../lib/notify/index.js";
 
 /**
  * Platform-admin view of the job queue (Wave 9 A1): counts per status and job type, the oldest due jobs, the dead jobs and
@@ -97,7 +98,7 @@ adminJobRoutes.get("/stats", async (c) => {
   });
 });
 
-/** Re-schedules a `dead` job: attempts reset, due immediately, error cleared. Only dead jobs; everything else is a `409`. */
+/** Re-schedules a `dead` job: attempts reset, due immediately, error cleared, deliveries its last attempt left `sending` released. Only dead jobs; everything else is a `409`. */
 adminJobRoutes.post("/:id/retry", async (c) => {
   const id = c.req.param("id");
   if (!isUuid(id)) throw new NotFoundError("Job not found");
@@ -106,8 +107,9 @@ adminJobRoutes.post("/:id/retry", async (c) => {
       .update(jobs)
       .set({ status: "queued", attempts: 0, runAt: sql`now()`, lastError: null, lockedBy: null, lockedUntil: null, finishedAt: null, updatedAt: sql`now()` })
       .where(and(eq(jobs.id, id), eq(jobs.status, "dead")))
-      .returning({ id: jobs.id, type: jobs.type });
+      .returning({ id: jobs.id, type: jobs.type, payload: jobs.payload });
     if (updated) {
+      await releaseClaimedDeliveries(tx, updated);
       await writeAudit(tx, { eventType: "admin.job_retry", subjectId: id, payload: { type: updated.type, actor: c.get("user").id } });
       return updated;
     }

@@ -15,7 +15,7 @@ import type { JobContext } from "../jobs/registry.js";
 import { getMailSender, waitForMailSlot } from "./mailer.js";
 import { oneLine, renderNotifyEmail } from "./templates.js";
 import { unsubscribeHeaders, unsubscribeUrlFor } from "./unsubscribe.js";
-import { ACCOUNT_EXPORT_EVENT_KEY, type DeliveryContent } from "./types.js";
+import { ACCOUNT_EXPORT_EVENT_KEY, EMAIL_JOB_TYPE, PUSH_JOB_TYPE, type DeliveryContent } from "./types.js";
 
 const logoAttachment: EmailAttachment[] = [{ filename: "logo.png", path: LOGO_PATH, cid: LOGO_CID }];
 
@@ -167,6 +167,19 @@ export async function reapDeadDeliveries(): Promise<number> {
     UPDATE message_deliveries SET content = content || '{"body": "", "ctaUrl": null, "rendered": null}'::jsonb
     WHERE channel = 'email' AND status = 'failed' AND error_code = 'job_dead' AND content->>'sensitive' = 'true' AND content->>'body' <> ''`);
   return result.rowCount ?? 0;
+}
+
+/**
+ * Call when a dead job is re-scheduled with its attempts reset (`POST /admin/jobs/:id/retry`), in the same transaction. A row its last
+ * attempt left `sending` remembers that attempt number, so the restarted job (attempt 1) would take it for a row somebody else is
+ * sending, skip it and end `done`; the reaper only looks at dead jobs, so the row would stay `sending` for good. With 0 the handlers
+ * treat it as left behind by an earlier attempt: mails and club pushes are sent again, platform pushes end `push_unconfirmed`.
+ */
+export async function releaseClaimedDeliveries(executor: Pick<typeof db, "update">, job: { type: string; payload: Record<string, unknown> }): Promise<void> {
+  const raw = job.type === EMAIL_JOB_TYPE ? [job.payload.deliveryId] : job.type === PUSH_JOB_TYPE && Array.isArray(job.payload.deliveryIds) ? (job.payload.deliveryIds as unknown[]) : [];
+  const ids = raw.filter((v): v is string => typeof v === "string");
+  if (ids.length === 0) return;
+  await executor.update(messageDeliveries).set({ attempts: 0 }).where(and(inArray(messageDeliveries.id, ids), eq(messageDeliveries.status, "sending")));
 }
 
 /** Wipes secrets (invite link) from the proof-of-delivery row; title and the fact of delivery stay. */
